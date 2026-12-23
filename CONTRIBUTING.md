@@ -55,11 +55,15 @@ zig build run -- --json-api      # JSON API over stdin and stdout
 
 ## Release
 
-1. Set `version` in `gpui-app/Cargo.toml` and merge it.
+1. Set `version` in `gpui-app/Cargo.toml`, write that version's section in
+   [CHANGELOG.md](CHANGELOG.md), and merge them. The section becomes the release notes,
+   so link to images by their full address.
 2. Tag it: `git tag -a v1.x.x -m "Clipz v1.x.x" && git push origin v1.x.x`.
    GitHub Actions tests, builds `Clipz.dmg` and publishes the release.
 3. If no macOS runner is available, publish from your Mac instead:
-   `./scripts/build-app.sh && gh release create v1.x.x Clipz.dmg --verify-tag`.
-4. Set `version` in `Casks/clipz.rb`, here and in
+   `./scripts/build-app.sh && ./scripts/release-notes.sh 1.x.x | gh release create v1.x.x Clipz.dmg --verify-tag --notes-file -`.
+4. If the section links to a video, attach it: `gh release upload v1.x.x video.mp4`. Keep
+   only a small `.webp` preview in `docs/media`.
+5. Set `version` in `Casks/clipz.rb`, here and in
    [homebrew-clipz](https://github.com/DuarteFaria/homebrew-clipz). Homebrew users stay
    on the previous version until then.

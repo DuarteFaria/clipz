@@ -1,3 +1,4 @@
+use crate::settings::SourceApp;
 use gpui::{Hsla, SharedString};
 use serde::Deserialize;
 use std::path::Path;
@@ -7,7 +8,7 @@ use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 const PATH_SEPARATOR: char = '\0';
 const LABEL_CHARS: usize = 160;
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Hash, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum EntryKind {
     Text,
@@ -27,6 +28,9 @@ pub struct WireEntry {
     kind: EntryKind,
     is_current: bool,
     pinned: bool,
+    rich: bool,
+    /// Bundle ID and name, separated by a space.
+    app: Option<String>,
 }
 
 /// Everything a row or a search needs is derived once, off the UI thread.
@@ -41,6 +45,9 @@ pub struct Entry {
     pub timestamp: i64,
     pub is_current: bool,
     pub pinned: bool,
+    /// Also has a formatted version, which only the backend holds.
+    pub rich: bool,
+    pub app: Option<SourceApp>,
     haystack: String,
 }
 
@@ -49,15 +56,22 @@ impl From<WireEntry> for Entry {
         let (label, detail) = describe(wire.kind, &wire.content);
         let kind_words = match wire.kind {
             EntryKind::Text => "",
-            EntryKind::Image => "image",
+            EntryKind::Image => "image ",
             EntryKind::File => "file ",
             EntryKind::Url => "link url ",
             EntryKind::Color => "color ",
         };
-        let haystack = match wire.kind {
-            EntryKind::Image => kind_words.into(),
-            _ => fold(&format!("{kind_words}{}", wire.content)),
+        let app = wire.app.as_deref().and_then(|app| app.split_once(' '));
+        let app = app.map(|(bundle_id, name)| SourceApp {
+            bundle_id: bundle_id.into(),
+            name: name.into(),
+        });
+        let app_name = app.as_ref().map_or("", |app| &app.name);
+        let content = match wire.kind {
+            EntryKind::Image => "",
+            _ => &wire.content,
         };
+        let haystack = fold(&format!("{kind_words}{app_name}\n{content}"));
         Self {
             id: wire.id,
             kind: wire.kind,
@@ -68,6 +82,8 @@ impl From<WireEntry> for Entry {
             timestamp: wire.timestamp,
             is_current: wire.is_current,
             pinned: wire.pinned,
+            rich: wire.rich,
+            app,
         }
     }
 }
@@ -132,7 +148,7 @@ fn describe(kind: EntryKind, content: &str) -> (String, Option<String>) {
     }
 }
 
-fn shorten_home(path: &Path) -> String {
+pub fn shorten_home(path: &Path) -> String {
     match std::env::var_os("HOME").and_then(|home| path.strip_prefix(home).ok().map(Path::to_owned)) {
         Some(relative) => format!("~/{}", relative.display()),
         None => path.display().to_string(),
@@ -208,6 +224,8 @@ pub mod tests {
             kind,
             is_current: false,
             pinned: false,
+            rich: false,
+            app: Some("com.example.app Café".into()),
         }
         .into()
     }
@@ -228,6 +246,11 @@ pub mod tests {
         );
         assert_eq!(search(&entries, "image"), [2]);
         assert_eq!(search(&entries, "  "), [0, 1, 2]);
+        assert_eq!(
+            search(&entries, "cafe image"),
+            [2],
+            "the source app is searchable"
+        );
         assert!(search(&entries, "docs paulo").is_empty());
     }
 

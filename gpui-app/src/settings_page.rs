@@ -1,6 +1,6 @@
 use crate::{
     macos,
-    popover::{icon_button, text_button, Page, Popover, AMBER, HAIRLINE, INK, PAPER, RED, TEXT_SOFT, WELL},
+    popover::{icon_button, text_button, Page, Popover, AMBER, HAIRLINE, INK, PAPER, TEXT_SOFT, WELL},
     settings::{hotkey_from, shortcut_label},
 };
 use gpui::{div, prelude::*, px, rgb, rgba, Context, KeyDownEvent, SharedString, Window};
@@ -130,28 +130,14 @@ impl Popover {
             .child(
                 row(
                     "Clear history",
-                    Some("Keeps pins and what is on the clipboard.".into()),
+                    Some("Keeps pins and the current entry. ⌘Z undoes it.".into()),
                 )
-                .child(
-                    text_button(
-                        "clear",
-                        if self.confirming_clear {
-                            "Click to confirm"
-                        } else {
-                            "Clear…"
-                        },
-                    )
-                    .when(self.confirming_clear, |el| el.text_color(rgb(RED)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.confirming_clear {
-                            this.clipz.update(cx, |clipz, cx| clipz.clear(cx));
-                            this.show(Page::History, cx);
-                        } else {
-                            this.confirming_clear = true;
-                            cx.notify();
-                        }
-                    })),
-                ),
+                .child(text_button("clear", "Clear").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.clipz.update(cx, |clipz, cx| clipz.clear(cx));
+                        this.show(Page::History, cx);
+                    },
+                ))),
             )
             .child(heading("Never capture from"))
             .children(ignored)
@@ -176,7 +162,21 @@ impl Popover {
                     .border_color(rgba(HAIRLINE))
                     .text_color(rgb(TEXT_SOFT))
                     .child(concat!("Clipz ", env!("CARGO_PKG_VERSION")))
-                    .child(text_button("quit", "Quit  ⌘Q").on_click(|_, _, cx| cx.quit())),
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.0))
+                            .child(text_button("whats-new", "What's new").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    cx.open_url(concat!(
+                                        "https://github.com/DuarteFaria/clipz/releases/tag/v",
+                                        env!("CARGO_PKG_VERSION")
+                                    ));
+                                    this.clipz.update(cx, |clipz, cx| clipz.close(cx));
+                                },
+                            )))
+                            .child(text_button("quit", "Quit  ⌘Q").on_click(|_, _, cx| cx.quit())),
+                    ),
             )
     }
 }

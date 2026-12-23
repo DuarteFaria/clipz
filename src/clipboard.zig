@@ -5,6 +5,10 @@ pub const ClipboardType = enum { text, image, file, url, color };
 pub const ClipboardContent = struct {
     content: []const u8,
     type: ClipboardType,
+    /// File holding the formatted versions of the text.
+    rich: ?[]const u8 = null,
+    /// Copied on another device, through Universal Clipboard.
+    remote: bool = false,
 };
 
 /// A file entry holds every copied path. NUL is the one byte a path cannot contain.

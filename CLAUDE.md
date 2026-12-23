@@ -40,15 +40,20 @@ The frontend spawns `clipz --json-api --low-power --max-entries=N --expire-days=
 
 **Commands (plain text):**
 - `get-entries`, `clear` (keeps pins and the current entry), `quit`
+- `undo` — brings back what the last `remove-entry-id` or `clear` took, for five minutes
 - `select-entry-id:<id>`, `remove-entry-id:<id>`, `toggle-pin-id:<id>`
+- `select-plain-id:<id>` — like `select-entry-id`, without the formatting
+- `source-app:<bundle id> <name>` — the app in front, where the next copies come from;
+  empty when unknown. Anything not captured yet is attributed to the previous app
 - `capture` — check the clipboard now instead of at the next poll
 - `pause` / `resume` — copies made while paused are never captured, even after resuming
 - `max-entries:<n>`, `expire-days:<n>` (0 keeps entries forever)
 
 **Messages (JSON):**
 - `{"type":"ready"}`, always first, then an `entries` frame
-- `{"type":"entries","data":[{id,content,timestamp,type,isCurrent,pinned}]}` — the
-  whole history, sent once per change
+- `{"type":"entries","undoable":n,"data":[{id,content,timestamp,type,isCurrent,pinned,rich,app}]}`
+  — the whole history, sent once per change. `undoable` is how many entries `undo` would
+  bring back, `rich` says whether there is formatting, `app` is as in `source-app` or null
 - `select-success`, `remove-success` (`id`), `pin-toggled` (`id`, `pinned`), each
   followed by one `entries` frame
 - `{"type":"error","source":"startup|persistence|recovery|restore|command|capture","message":"..."}`
@@ -65,12 +70,15 @@ down cleanly. Diagnostics belong on stderr, and must never include clipboard con
 - `pasteboard.zig` — all NSPasteboard access: capture, restore, change count
 - `clipboard.zig` — entry types and text classification
 - `persistence.zig` — JSON v4 history, atomic saves, single-process lock, quarantine
-- `image_storage.zig` — private image files, full-content comparison, scoped deletion
+- `image_storage.zig` — private image and formatting files, full-content comparison,
+  scoped deletion
 - `ui.zig`, `command.zig` — interactive terminal mode
 
 Capture order is: private markers (skipped), files, text, images. Text beats an
 attached image unless it is only the image's address, because spreadsheets attach a
-rendering of the copied cells. Restoring records the change count of Clipz's own
+rendering of the copied cells. The RTF and HTML versions of a text are saved together in
+one property list file. Copying the same content again keeps the entry and takes the
+formatting and app of the latest copy. Restoring records the change count of Clipz's own
 write so the monitor does not capture it again. Oversized content is reported once;
 other read failures retry a bounded number of times. `capture_mutex` is taken before
 `state_mutex`.
@@ -83,7 +91,8 @@ other read failures retry a bounded number of times. `capture_mutex` is taken be
 - `popover.rs`, `settings_page.rs` — the view. The list is virtualized, so row height
   is fixed (`ROW_HEIGHT`)
 - `entry.rs` — labels, search text and colors, derived once on the reader thread
-- `thumbnail.rs` — scaled images; never pass a file path to `img()`, gpui would keep the
+- `preview.rs` — what ⌘Y shows for images and files: the text itself, or Quick Look
+- `thumbnail.rs` — scaled images and app icons; never pass a file path to `img()`, gpui would keep the
   full-size decode for the life of the app
 - `macos.rs` — status item, placement, frontmost app, ⌘V, login item
 
@@ -93,10 +102,12 @@ that cannot be registered at launch.
 
 ### Persistence
 History uses `~/.clipz_history.json` v4 (`version`, `next_id`, `entries[]` with `id`,
-`content`, `timestamp` in seconds, `type`, `pinned`). Versions 1–3 are accepted; newer
+`content`, `timestamp` in seconds, `type`, `pinned`, and optionally `rich`, the path of
+the formatting file, and `app`). Versions 1–3 are accepted; newer
 ones are left alone. Malformed history is renamed to `.corrupt-*`. Images live in
 `~/Library/Application Support/Clipz/images`; legacy `/tmp` images are copied on load.
-Image deletion follows a successful history save.
+Images and formatting are deleted after the deletion can no longer be undone and the
+history has been saved.
 
 Tests must not use the real clipboard or HOME history. Use `ClipboardAccess`,
 `initWithPersistencePath`, unique pasteboards, or `HOME` plus `CLIPZ_PASTEBOARD`.

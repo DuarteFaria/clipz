@@ -847,6 +847,7 @@ name = "clipz-gpui"
 version = "1.1.0"
 dependencies = [
  "anyhow",
+ "block",
  "cocoa 0.25.0",
  "futures",
  "global-hotkey",

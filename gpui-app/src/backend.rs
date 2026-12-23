@@ -17,6 +17,7 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 pub enum Message {
     Entries {
         data: Vec<Entry>,
+        undoable: usize,
     },
     SelectSuccess,
     Error {
@@ -146,7 +147,7 @@ mod tests {
         let frames = concat!(
             r#"{"type":"ready"}"#,
             "\n",
-            r#"{"type":"entries","data":[{"id":1,"content":"a\u0000\b","timestamp":1000,"type":"text","isCurrent":true,"pinned":false}]}"#,
+            r#"{"type":"entries","undoable":2,"data":[{"id":1,"content":"a\u0000\b","timestamp":1000,"type":"text","isCurrent":true,"pinned":false,"rich":true,"app":null}]}"#,
             "\n",
             r#"{"type":"error","source":"persistence","message":"disk full"}"#,
             "\n",
@@ -160,7 +161,7 @@ mod tests {
             messages.as_slice(),
             [
                 Message::Other,
-                Message::Entries { data },
+                Message::Entries { data, undoable: 2 },
                 Message::Error { source: ErrorSource::Persistence, .. },
                 Message::ErrorResolved { source: ErrorSource::Capture },
                 Message::Error { source: ErrorSource::Command, .. },

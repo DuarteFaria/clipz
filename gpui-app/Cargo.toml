@@ -13,4 +13,5 @@ global-hotkey = "0.7.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 unicode-normalization = "0.1"
 cocoa = "0.25"
+block = "0.1"
 objc = "0.2"

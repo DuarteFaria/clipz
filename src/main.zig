@@ -144,6 +144,8 @@ fn sendEntries(clipboard_manager: *manager.ClipboardManager) !void {
         type: clipboard.ClipboardType,
         isCurrent: bool,
         pinned: bool,
+        rich: bool,
+        app: ?[]const u8,
     };
     const allocator = clipboard_manager.allocator;
 
@@ -160,8 +162,10 @@ fn sendEntries(clipboard_manager: *manager.ClipboardManager) !void {
         .type = entry.entry_type,
         .isCurrent = entry.is_current,
         .pinned = entry.pinned,
+        .rich = entry.is_rich,
+        .app = entry.app,
     };
-    try writeFrame(.{ .type = "entries", .data = data });
+    try writeFrame(.{ .type = "entries", .undoable = clipboard_manager.undoableCount(), .data = data });
 }
 
 fn onEntriesChanged(clipboard_manager: *manager.ClipboardManager) void {
@@ -206,7 +210,7 @@ fn runJsonApi(clipboard_manager: *manager.ClipboardManager) !void {
         const command = std.mem.trim(u8, line, " \t\r");
         if (std.mem.eql(u8, command, "quit")) return;
         runCommand(clipboard_manager, command) catch |err| {
-            const source: ErrorSource = if (std.mem.startsWith(u8, command, "select-entry-id:")) .restore else .command;
+            const source: ErrorSource = if (std.mem.startsWith(u8, command, "select-")) .restore else .command;
             try sendError(err, source);
         };
     }
@@ -222,11 +226,17 @@ fn runCommand(clipboard_manager: *manager.ClipboardManager, command: []const u8)
     } else if (std.mem.eql(u8, command, "resume")) {
         clipboard_manager.setPaused(false);
     } else if (std.mem.eql(u8, command, "clear")) {
-        clipboard_manager.clearHistory();
+        try clipboard_manager.clearHistory();
         try sendEntries(clipboard_manager);
-    } else if (argument(command, "select-entry-id:")) |value| {
+    } else if (std.mem.eql(u8, command, "undo")) {
+        try clipboard_manager.undoRemoval();
+        try sendEntries(clipboard_manager);
+    } else if (argument(command, "source-app:")) |value| {
+        try clipboard_manager.setSourceApp(value);
+    } else if (argument(command, "select-entry-id:") orelse argument(command, "select-plain-id:")) |value| {
         const id = try parseArgument(u64, value);
-        try clipboard_manager.selectEntryById(id);
+        const plain = std.mem.startsWith(u8, command, "select-plain-id:");
+        try clipboard_manager.selectEntryById(id, if (plain) .plain else .formatted);
         try send(.{ .type = "select-success", .id = id });
         try sendEntries(clipboard_manager);
     } else if (argument(command, "remove-entry-id:")) |value| {

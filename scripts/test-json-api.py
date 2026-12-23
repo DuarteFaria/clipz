@@ -55,7 +55,8 @@ class JsonApiTests(unittest.TestCase):
             f"const board = $.NSPasteboard.pasteboardWithName('{self.pasteboard}');"
             f"{body};"
         )
-        subprocess.run(["osascript", "-l", "JavaScript"], input=source.encode(), check=True, capture_output=True)
+        run = subprocess.run(["osascript", "-l", "JavaScript"], input=source.encode(), check=True, capture_output=True)
+        return run.stdout.decode().strip()
 
     def copy(self, representations):
         body = "board.clearContents;"
@@ -153,6 +154,34 @@ class JsonApiTests(unittest.TestCase):
         self.start()
         self.assertEqual(self.wait_for_current()[0]["content"], text)
         self.quit()
+
+    def test_formatting_is_restored_unless_plain_text_is_asked_for(self):
+        rtf = rb"{\rtf1 \b bold}"
+        self.copy({TEXT: b"bold", "public.rtf": rtf, "public.html": b"<b>bold</b>"})
+        self.start()
+        self.send("source-app:com.example.editor Some Editor")
+        entry = self.wait_for_current()[0]
+        self.assertEqual((entry["content"], entry["rich"], entry["app"]), ("bold", True, None))
+        formatting = next((self.home / "Library/Application Support/Clipz/images").iterdir())
+        self.assertEqual(formatting.stat().st_mode & 0o777, 0o600)
+
+        restored = "ObjC.unwrap(board.stringForType('public.rtf'))"
+        self.send(f"select-entry-id:{entry['id']}")
+        self.wait_for_current()
+        self.assertEqual(self.script(restored), rtf.decode())
+        self.send(f"select-plain-id:{entry['id']}")
+        self.wait_for_current()
+        self.assertEqual(self.script(restored), "")
+
+        self.send(f"remove-entry-id:{entry['id']}")
+        self.read_message()
+        self.assertEqual(self.read_message()["undoable"], 1)
+        self.send("undo")
+        restored = self.read_message()
+        self.assertEqual((restored["undoable"], restored["data"][0]["rich"]), (0, True))
+        self.send(f"remove-entry-id:{entry['id']}")
+        self.quit()
+        self.assertFalse(formatting.exists())
 
     def test_failed_selection_and_bad_commands_report_errors(self):
         self.seed([self.entry(1, str(self.home / "missing.png"), "image")])
