@@ -41,7 +41,7 @@ out of these three milestones.
 - [x] Shortcut settings survive restart; registration conflicts leave the app usable.
 - [x] Displayed shortcut hints match the active bindings.
 - [x] Successful selection closes the popover; failures remain visible.
-- [x] Open, close, and toggle behavior is explicit and covered by tests.
+- [x] Open, close, and toggle behavior is explicit (not covered by tests).
 - [ ] Popover placement works across different display arrangements.
 - [x] Enter remains a copy action, without automatic paste.
 - [x] Regression tests and user documentation cover the keyboard workflow.

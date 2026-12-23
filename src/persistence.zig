@@ -10,6 +10,22 @@ pub const LoadResult = struct {
     needs_save: bool = false,
 };
 
+const StoredEntry = struct {
+    id: u64 = 0,
+    content: []const u8,
+    timestamp: i64,
+    type: clipboard.ClipboardType = .text,
+    pinned: bool = false,
+};
+
+const StoredHistory = struct {
+    version: u32 = current_version,
+    next_id: u64 = 1,
+    entries: []const StoredEntry,
+};
+
+const current_version = 4;
+
 fn hasEntryId(entries: []const manager.ClipboardEntry, entry_id: u64) bool {
     for (entries) |entry| {
         if (entry.id == entry_id) return true;
@@ -56,43 +72,16 @@ pub const Persistence = struct {
         defer arena.deinit();
         const arena_allocator = arena.allocator();
 
-        var json = std.ArrayList(u8){};
-        var writer = json.writer(arena_allocator);
-
-        try writer.writeAll("{\n");
-        try writer.print("  \"version\": 4,\n", .{});
-        try writer.print("  \"next_id\": {d},\n", .{next_entry_id});
-        try writer.print("  \"entries\": [\n", .{});
-
-        for (entries, 0..) |entry, i| {
-            try writer.writeAll("    {\n");
-            try writer.print("      \"id\": {d},\n", .{entry.id});
-            try writer.writeAll("      \"content\": \"");
-            for (entry.content) |c| {
-                switch (c) {
-                    '"' => try writer.writeAll("\\\""),
-                    '\\' => try writer.writeAll("\\\\"),
-                    '\n' => try writer.writeAll("\\n"),
-                    '\r' => try writer.writeAll("\\r"),
-                    '\t' => try writer.writeAll("\\t"),
-                    0x00...0x08, 0x0b, 0x0c, 0x0e...0x1f => try writer.print("\\u{x:0>4}", .{c}),
-                    else => try writer.writeByte(c),
-                }
-            }
-            try writer.writeAll("\",\n");
-            try writer.print("      \"timestamp\": {d},\n", .{entry.timestamp});
-            try writer.print("      \"type\": \"{s}\",\n", .{@tagName(entry.entry_type)});
-            try writer.print("      \"pinned\": {s}\n", .{if (entry.pinned) "true" else "false"});
-
-            if (i < entries.len - 1) {
-                try writer.writeAll("    },\n");
-            } else {
-                try writer.writeAll("    }\n");
-            }
-        }
-
-        try writer.writeAll("  ]\n");
-        try writer.writeAll("}\n");
+        const stored = try arena_allocator.alloc(StoredEntry, entries.len);
+        for (entries, stored) |entry, *out| out.* = .{
+            .id = entry.id,
+            .content = entry.content,
+            .timestamp = entry.timestamp,
+            .type = entry.entry_type,
+            .pinned = entry.pinned,
+        };
+        const history = StoredHistory{ .next_id = next_entry_id, .entries = stored };
+        const json = try std.json.Stringify.valueAlloc(arena_allocator, history, .{ .whitespace = .indent_2 });
 
         const temp_path = try std.fmt.allocPrint(allocator, "{s}.tmp-{x}", .{ self.getFilePath(), std.crypto.random.int(u64) });
         defer allocator.free(temp_path);
@@ -104,7 +93,7 @@ pub const Persistence = struct {
 
             try std.posix.fchmod(file.handle, 0o600);
 
-            try file.writeAll(json.items);
+            try file.writeAll(json);
             try file.sync();
         }
 
@@ -148,105 +137,35 @@ pub const Persistence = struct {
         defer arena.deinit();
         const arena_allocator = arena.allocator();
 
-        const content = try file.readToEndAlloc(arena_allocator, 10 * 1024 * 1024);
-
-        // Try to parse JSON, but if it fails, return empty entries instead of crashing
-        var parsed = std.json.parseFromSlice(std.json.Value, arena_allocator, content, .{}) catch |err| {
+        const content = try file.readToEndAlloc(arena_allocator, std.math.maxInt(usize));
+        const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+        const header = std.json.parseFromSliceLeaky(struct { version: u32 = 1 }, arena_allocator, content, options) catch |err| {
             if (err == error.OutOfMemory) return err;
-            std.debug.print("Failed to parse JSON file: {}\n", .{err});
             return try self.quarantine(allocator);
         };
-        defer parsed.deinit();
-        const root = parsed.value;
-
-        if (root != .object) {
+        if (header.version < 1 or header.version > current_version) return error.UnsupportedHistoryVersion;
+        // All or nothing: a malformed record must not be silently discarded.
+        const history = std.json.parseFromSliceLeaky(StoredHistory, arena_allocator, content, options) catch |err| {
+            if (err == error.OutOfMemory) return err;
             return try self.quarantine(allocator);
-        }
+        };
 
-        const version = if (root.object.get("version")) |v| if (v == .integer) v.integer else 1 else 1;
-        if (version < 1 or version > 4) return error.UnsupportedHistoryVersion;
-        if (root.object.get("version")) |v| {
-            if (v != .integer) return try self.quarantine(allocator);
-        }
-        const entries_array = root.object.get("entries") orelse return try self.quarantine(allocator);
-        if (entries_array != .array) return try self.quarantine(allocator);
-        // Validate before constructing entries; do not silently discard malformed records.
-        for (entries_array.array.items) |item| {
-            if (item != .object) return try self.quarantine(allocator);
-            const c = item.object.get("content") orelse return try self.quarantine(allocator);
-            const t = item.object.get("timestamp") orelse return try self.quarantine(allocator);
-            if (c != .string or t != .integer) return try self.quarantine(allocator);
-            if (item.object.get("type")) |entry_type| {
-                if (entry_type != .string or std.meta.stringToEnum(clipboard.ClipboardType, entry_type.string) == null)
-                    return try self.quarantine(allocator);
-            }
-            if (item.object.get("pinned")) |pinned| {
-                if (pinned != .bool) return try self.quarantine(allocator);
-            }
-        }
-
-        for (entries_array.array.items) |item| {
-            if (item != .object) continue;
-            const content_field = item.object.get("content") orelse continue;
-            const timestamp_field = item.object.get("timestamp") orelse continue;
-            if (content_field != .string or timestamp_field != .integer) continue;
-
-            const content_str = content_field.string;
-            const timestamp = timestamp_field.integer;
-
-            // Handle entry type - default to text for backward compatibility
-            var entry_type: clipboard.ClipboardType = .text;
-            if (version >= 2) {
-                if (item.object.get("type")) |type_field| {
-                    if (type_field == .string) {
-                        const type_str = type_field.string;
-                        if (std.mem.eql(u8, type_str, "image")) {
-                            entry_type = .image;
-                        } else if (std.mem.eql(u8, type_str, "file")) {
-                            entry_type = .file;
-                        } else if (std.mem.eql(u8, type_str, "url")) {
-                            entry_type = .url;
-                        } else if (std.mem.eql(u8, type_str, "color")) {
-                            entry_type = .color;
-                        } else {
-                            entry_type = .text;
-                        }
-                    }
-                }
-            }
-
-            var pinned = false;
-            if (version >= 3) {
-                if (item.object.get("pinned")) |pinned_field| {
-                    if (pinned_field == .bool) {
-                        pinned = pinned_field.bool;
-                    }
-                }
-            }
-
-            var entry_id = next_entry_id;
-            if (version >= 4) {
-                if (item.object.get("id")) |id_field| {
-                    if (id_field == .integer and id_field.integer > 0) {
-                        entry_id = std.math.cast(u64, id_field.integer) orelse next_entry_id;
-                    }
-                }
-            }
-            if (entry_id == 0) entry_id = next_entry_id;
+        for (history.entries) |item| {
+            var entry_id = if (item.id == 0) next_entry_id else item.id;
             while (hasEntryId(entries.items, entry_id)) {
                 entry_id = next_entry_id;
                 next_entry_id +%= 1;
                 if (next_entry_id == 0) next_entry_id = 1;
             }
 
-            var content_copy = try allocator.dupe(u8, content_str);
+            var content_copy = try allocator.dupe(u8, item.content);
             errdefer allocator.free(content_copy);
-            if (entry_type == .image and (image_storage.ImageStore{ .root = self.legacy_image_root }).owns(content_str)) {
+            if (item.type == .image and (image_storage.ImageStore{ .root = self.legacy_image_root }).owns(item.content)) {
                 const root_path = try self.imageRoot(allocator);
                 defer allocator.free(root_path);
-                const migrated = (image_storage.ImageStore{ .root = root_path }).migrateFrom(allocator, self.legacy_image_root, content_str) catch |err| blk: {
+                const migrated = (image_storage.ImageStore{ .root = root_path }).migrateFrom(allocator, self.legacy_image_root, item.content) catch |err| blk: {
                     if (err == error.OutOfMemory) return err;
-                    std.debug.print("Clipz: could not migrate image {s}: {}\n", .{ content_str, err });
+                    std.debug.print("Clipz: could not migrate the image of entry {d}: {}\n", .{ entry_id, err });
                     break :blk null;
                 };
                 if (migrated) |path| {
@@ -258,9 +177,9 @@ pub const Persistence = struct {
             const entry = manager.ClipboardEntry{
                 .id = entry_id,
                 .content = content_copy,
-                .timestamp = timestamp,
-                .entry_type = entry_type,
-                .pinned = pinned,
+                .timestamp = item.timestamp,
+                .entry_type = item.type,
+                .pinned = item.pinned,
             };
             try entries.append(allocator, entry);
 
@@ -270,16 +189,7 @@ pub const Persistence = struct {
             }
         }
 
-        if (version >= 4) {
-            if (root.object.get("next_id")) |next_id_field| {
-                if (next_id_field == .integer and next_id_field.integer > 0) {
-                    const parsed_next_id = std.math.cast(u64, next_id_field.integer) orelse next_entry_id;
-                    if (parsed_next_id > next_entry_id) {
-                        next_entry_id = parsed_next_id;
-                    }
-                }
-            }
-        }
+        next_entry_id = @max(next_entry_id, history.next_id);
 
         return .{
             .entries = entries,
@@ -288,11 +198,14 @@ pub const Persistence = struct {
         };
     }
 
-    pub fn clearPersistence(self: *Persistence) !void {
-        // Delete the persistence file completely
-        std.fs.cwd().deleteFile(self.getFilePath()) catch |err| switch (err) {
-            error.FileNotFound => {}, // File doesn't exist, that's fine
-            else => return err,
+    /// Two processes sharing one history would overwrite each other's saves.
+    /// The lock lasts as long as the returned file stays open.
+    pub fn acquireLock(self: *const Persistence, allocator: std.mem.Allocator) !std.fs.File {
+        const path = try std.fmt.allocPrint(allocator, "{s}.lock", .{self.getFilePath()});
+        defer allocator.free(path);
+        return std.fs.cwd().createFile(path, .{ .lock = .exclusive, .lock_nonblocking = true, .mode = 0o600 }) catch |err| switch (err) {
+            error.WouldBlock => error.AlreadyRunning,
+            else => err,
         };
     }
 

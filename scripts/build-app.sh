@@ -20,7 +20,7 @@ zig build -Doptimize=ReleaseSafe
 
 # ── 2. Build Rust frontend ────────────────────────────────────────────────────
 echo "▸ Building Rust frontend (release)..."
-cargo build --release -p clipz-gpui
+cargo build --release --locked -p clipz-gpui
 
 # ── 3. Assemble .app bundle ───────────────────────────────────────────────────
 echo "▸ Assembling $APP_NAME.app..."
@@ -33,7 +33,11 @@ cp "$PROJECT/zig-out/bin/clipz"          "$RESOURCES/bin/clipz"
 cp "$PROJECT/gpui-app/Info.plist"        "$APP/Contents/Info.plist"
 cp "$PROJECT/gpui-app/AppIcon.icns"      "$RESOURCES/AppIcon.icns"
 
-# ── 4. Ad-hoc code sign (required on Apple Silicon; skips Gatekeeper prompt) ─
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$PROJECT/gpui-app/Cargo.toml" | head -1)"
+plutil -replace CFBundleVersion -string "$VERSION" "$APP/Contents/Info.plist"
+plutil -replace CFBundleShortVersionString -string "$VERSION" "$APP/Contents/Info.plist"
+
+# ── 4. Ad-hoc code sign (required on Apple Silicon; not notarized) ────────
 echo "▸ Ad-hoc code signing..."
 codesign --force --deep --sign - "$APP"
 
