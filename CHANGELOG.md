@@ -14,6 +14,11 @@
 - ⌘Z brings back what you deleted, even the whole history, for about five minutes.
 - Settings links to what's new in your version.
 
+### Better
+
+- Pointing at an entry highlights the whole row evenly, and long labels fade out before
+  its buttons.
+
 ### Good to know
 
 - Entries copied before this version have no app or formatting.
