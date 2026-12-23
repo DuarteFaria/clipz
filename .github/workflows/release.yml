@@ -7,12 +7,15 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-26
     permissions:
       contents: write
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check that the tag matches the app version
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" gpui-app/Cargo.toml
 
       - name: Install Zig
         uses: mlugg/setup-zig@v2
@@ -31,7 +34,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            zig-cache
+            .zig-cache
             ~/.cache/zig
           key: zig-${{ runner.os }}-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**') }}
           restore-keys: |
@@ -40,6 +43,8 @@ jobs:
       - name: Run regression tests
         run: |
           zig build test --summary all
+          zig build
+          python3 scripts/test-json-api.py
           cargo test --locked -p clipz-gpui
 
       - name: Build Clipz.app and Clipz.dmg

@@ -1,12 +1,6 @@
 const std = @import("std");
-const builtin = @import("builtin");
 
-pub const ImageStorageError = error{
-    FailedToCreateDir,
-    FailedToSaveImage,
-    InvalidPath,
-    UnsupportedPlatform,
-};
+pub const Format = enum { png, jpg, tiff };
 
 pub fn imageDir(allocator: std.mem.Allocator) ![]u8 {
     const home = try std.process.getEnvVarOwned(allocator, "HOME");
@@ -56,11 +50,21 @@ pub const ImageStore = struct {
         try dir.deleteFile(name);
     }
 
-    /// Copy first; legacy files remain until (and after) history is durably saved.
-    pub fn migrate(self: ImageStore, allocator: std.mem.Allocator, source: []const u8) ![]u8 {
-        return self.migrateFrom(allocator, "/tmp/clipz_images", source);
+    pub fn save(self: ImageStore, allocator: std.mem.Allocator, bytes: []const u8, format: Format) ![]const u8 {
+        if (bytes.len == 0) return error.ClipboardReadFailed;
+        var dir = try self.open();
+        defer dir.close();
+        const filename = try generateImageFilename(allocator, format);
+        defer allocator.free(filename);
+        const file = try dir.createFile(filename, .{ .exclusive = true, .mode = 0o600 });
+        defer file.close();
+        errdefer dir.deleteFile(filename) catch {};
+        try file.writeAll(bytes);
+        try file.sync();
+        return std.fs.path.join(allocator, &.{ self.root, filename });
     }
 
+    /// Copy first; legacy files remain until (and after) history is durably saved.
     /// The legacy root is injectable so tests never access the user's old captures.
     pub fn migrateFrom(self: ImageStore, allocator: std.mem.Allocator, legacy_root: []const u8, source: []const u8) ![]u8 {
         if (!(ImageStore{ .root = legacy_root }).owns(source)) return error.InvalidPath;
@@ -95,127 +99,16 @@ pub const ImageStore = struct {
     }
 };
 
-fn imageFormat(signature: []const u8, path: []const u8) []const u8 {
-    if (std.mem.startsWith(u8, signature, "\x89PNG\r\n\x1a\n")) return "PNG";
-    if (std.mem.startsWith(u8, signature, "\xff\xd8\xff")) return "JPEG";
-    if (std.mem.startsWith(u8, signature, "II\x2a\x00") or std.mem.startsWith(u8, signature, "MM\x00\x2a")) return "TIFF";
+pub fn imageFormat(signature: []const u8, path: []const u8) Format {
+    if (std.mem.startsWith(u8, signature, "\x89PNG\r\n\x1a\n")) return .png;
+    if (std.mem.startsWith(u8, signature, "\xff\xd8\xff")) return .jpg;
+    if (std.mem.startsWith(u8, signature, "II\x2a\x00") or std.mem.startsWith(u8, signature, "MM\x00\x2a")) return .tiff;
     const ext = std.fs.path.extension(path);
-    if (std.mem.eql(u8, ext, ".jpg")) return "JPEG";
-    if (std.mem.eql(u8, ext, ".tiff")) return "TIFF";
-    return "PNG";
+    return if (ext.len > 1) std.meta.stringToEnum(Format, ext[1..]) orelse .png else .png;
 }
 
-pub fn ensureImageDir() !void {
-    const root = try imageDir(std.heap.page_allocator);
-    defer std.heap.page_allocator.free(root);
-    var dir = try (ImageStore{ .root = root }).open();
-    dir.close();
-}
-
-fn generateImageFilename(allocator: std.mem.Allocator, format: []const u8) ![]const u8 {
-    const timestamp = std.time.timestamp();
-    const random = std.crypto.random.int(u64);
-
-    const ext = if (std.mem.eql(u8, format, "PNG") or std.mem.eql(u8, format, "PNGf"))
-        "png"
-    else if (std.mem.eql(u8, format, "JPEG"))
-        "jpg"
-    else if (std.mem.eql(u8, format, "TIFF"))
-        "tiff"
-    else
-        "png";
-
-    return try std.fmt.allocPrint(allocator, "clipz_{d}_{x}.{s}", .{ timestamp, random, ext });
-}
-
-pub fn saveImageFromClipboard(allocator: std.mem.Allocator, format: []const u8) ![]const u8 {
-    switch (builtin.os.tag) {
-        .macos => {
-            if (!std.mem.eql(u8, format, "PNG") and !std.mem.eql(u8, format, "JPEG") and
-                !std.mem.eql(u8, format, "TIFF")) return error.FailedToSaveImage;
-            try ensureImageDir();
-
-            const filename = try generateImageFilename(allocator, format);
-            defer allocator.free(filename);
-
-            const root = try imageDir(allocator);
-            defer allocator.free(root);
-            const file_path = try std.fs.path.join(allocator, &.{ root, filename });
-            errdefer allocator.free(file_path);
-            const reserved = try std.fs.cwd().createFile(file_path, .{ .exclusive = true, .mode = 0o600 });
-            defer reserved.close();
-            errdefer std.fs.cwd().deleteFile(file_path) catch {};
-            // Paths are passed as arguments rather than interpolated into AppleScript.
-
-            // Read exactly the advertised representation. Never label JPEG/TIFF
-            // bytes as PNG (or vice versa) after a fallback.
-            const script =
-                \\on run argv
-                \\set imagePath to item 1 of argv
-                \\set imageFormat to item 2 of argv
-                \\if imageFormat is "PNG" then
-                \\  set imgData to the clipboard as «class PNGf»
-                \\else if imageFormat is "JPEG" then
-                \\  set imgData to the clipboard as JPEG picture
-                \\else if imageFormat is "TIFF" then
-                \\  set imgData to the clipboard as TIFF picture
-                \\else
-                \\  error "Unsupported image format"
-                \\end if
-                \\set imgFile to open for access POSIX file imagePath with write permission
-                \\try
-                \\  set eof imgFile to 0
-                \\  write imgData to imgFile
-                \\on error errMsg number errNum
-                \\  close access imgFile
-                \\  error errMsg number errNum
-                \\end try
-                \\close access imgFile
-                \\return "success"
-                \\end run
-            ;
-
-            const result = try std.process.Child.run(.{
-                .allocator = allocator,
-                .argv = &[_][]const u8{ "osascript", "-e", script, file_path, format },
-            });
-            defer allocator.free(result.stdout);
-            defer allocator.free(result.stderr);
-
-            if (result.term != .Exited or result.term.Exited != 0) {
-                return ImageStorageError.FailedToSaveImage;
-            }
-
-            const output = std.mem.trim(u8, result.stdout, " \t\r\n");
-            if (!std.mem.eql(u8, output, "success")) {
-                return ImageStorageError.FailedToSaveImage;
-            }
-
-            if ((try reserved.stat()).size == 0) return ImageStorageError.FailedToSaveImage;
-            try reserved.sync();
-            var dir = try (ImageStore{ .root = root }).open();
-            defer dir.close();
-            try std.posix.fsync(dir.fd);
-            return file_path;
-        },
-        else => return ImageStorageError.UnsupportedPlatform,
-    }
-}
-
-pub fn isManagedImagePath(path: []const u8) bool {
-    const root = imageDir(std.heap.page_allocator) catch return false;
-    defer std.heap.page_allocator.free(root);
-    return (ImageStore{ .root = root }).owns(path);
-}
-
-pub fn deleteImageFile(file_path: []const u8) !void {
-    const root = try imageDir(std.heap.page_allocator);
-    defer std.heap.page_allocator.free(root);
-    try (ImageStore{ .root = root }).delete(file_path);
-}
-
-pub fn isTempImagePath(path: []const u8) bool {
-    return isManagedImagePath(path);
+fn generateImageFilename(allocator: std.mem.Allocator, format: Format) ![]const u8 {
+    return std.fmt.allocPrint(allocator, "clipz_{d}_{x}.{s}", .{ std.time.timestamp(), std.crypto.random.int(u64), @tagName(format) });
 }
 
 pub fn compareImageFiles(file1_path: []const u8, file2_path: []const u8) !bool {
@@ -245,25 +138,6 @@ pub fn compareImageFiles(file1_path: []const u8, file2_path: []const u8) !bool {
         if (n1 != n2 or !std.mem.eql(u8, buffer1[0..n1], buffer2[0..n2])) return false;
         if (n1 == 0) return true;
     }
-}
-
-test "image equality compares beyond first kilobyte" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const a = std.testing.allocator;
-    const root = try tmp.dir.realpathAlloc(a, ".");
-    defer a.free(root);
-    const one = try std.fs.path.join(a, &.{ root, "one" });
-    defer a.free(one);
-    const two = try std.fs.path.join(a, &.{ root, "two" });
-    defer a.free(two);
-    var data = [_]u8{42} ** 4096;
-    try tmp.dir.writeFile(.{ .sub_path = "one", .data = &data });
-    try tmp.dir.writeFile(.{ .sub_path = "two", .data = &data });
-    try std.testing.expect(try compareImageFiles(one, two));
-    data[4095] = 43;
-    try tmp.dir.writeFile(.{ .sub_path = "two", .data = &data });
-    try std.testing.expect(!try compareImageFiles(one, two));
 }
 
 test "migration preserves image encoding even when legacy extension is wrong" {

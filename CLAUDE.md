@@ -15,8 +15,8 @@ Clipz is a macOS clipboard manager with two components:
 zig build                        # Build backend binary to zig-out/bin/clipz
 zig build run                    # Build and run in CLI mode
 zig build run -- --json-api      # Run in JSON API mode
-zig build run -- --low-power     # Run with low-power polling config
-zig build run -- --responsive    # Run with faster polling config
+zig build run -- --low-power     # Check every 250ms, save every 30s
+zig build run -- --responsive    # Check every 50ms, save every 2s
 zig build test --summary all     # Run module tests through src/tests.zig
 python3 scripts/test-json-api.py # Protocol tests; build the backend first
 ```
@@ -35,90 +35,68 @@ The gpui frontend expects the backend binary at `zig-out/bin/clipz` (dev) or `Re
 ## Architecture
 
 ### Communication Protocol (JSON API)
-The gpui frontend spawns `clipz --json-api --low-power` and communicates over stdin/stdout with newline-delimited JSON:
+The frontend spawns `clipz --json-api --low-power --max-entries=N --expire-days=N
+[--paused]` and exchanges newline-delimited frames over stdin/stdout.
 
-**Commands (frontend → backend, plain text):**
-- `get-entries` — request current clipboard history
-- `select-entry-id:<id>` — restore the entry to the clipboard and promote it
-- `remove-entry-id:<id>` — delete an entry
-- `toggle-pin-id:<id>` — toggle pinning
-- `select-entry:<index>`, `remove-entry:<index>`, `toggle-pin:<index>` — legacy 1-based display-position commands
-- `clear` — remove history except the actual current entry and pinned entries
-- `quit` — stop monitoring, flush pending history, and exit
+**Commands (plain text):**
+- `get-entries`, `clear` (keeps pins and the current entry), `quit`
+- `select-entry-id:<id>`, `remove-entry-id:<id>`, `toggle-pin-id:<id>`
+- `capture` — check the clipboard now instead of at the next poll
+- `pause` / `resume` — copies made while paused are never captured, even after resuming
+- `max-entries:<n>`, `expire-days:<n>` (0 keeps entries forever)
 
-**Messages (backend → frontend, JSON):**
-- `{"type":"ready","supportsIdCommands":true}` — first frame, before monitoring starts
-- `{"type":"entries","data":[...]}` — full entry list (sent on change and after commands)
-- `{"type":"select-success","id":N}` / `{"type":"remove-success","id":N}`
-- `{"type":"pin-toggled","id":N,"pinned":true}`
-- Legacy command responses use `index` instead of `id`.
-- `{"type":"success","message":"..."}` / `{"type":"error","message":"..."}`
-- Capture, restore, persistence, and recovery errors also include `source`.
-- `{"type":"error-resolved","source":"capture"}` — a failed capture recovered;
-  clear only the corresponding capture warning. `select-success` resolves a
-  restore warning, not unrelated persistence/recovery errors.
+**Messages (JSON):**
+- `{"type":"ready"}`, always first, then an `entries` frame
+- `{"type":"entries","data":[{id,content,timestamp,type,isCurrent,pinned}]}` — the
+  whole history, sent once per change
+- `select-success`, `remove-success` (`id`), `pin-toggled` (`id`, `pinned`), each
+  followed by one `entries` frame
+- `{"type":"error","source":"startup|persistence|recovery|restore|command|capture","message":"..."}`
+- `{"type":"error-resolved","source":"capture"}`
 
-IDs are stable across promotion, pinning, and reload. `isCurrent` is explicit and
-is not inferred from the ID or display position. It is unknown until startup
-capture and can be absent when the clipboard is empty or unreadable. The UI hides
-removal for the current entry; the backend can remove any entry by ID.
+IDs are stable across promotion, pinning and reload. `isCurrent` is explicit; it is
+absent while the clipboard is empty, private, unreadable, or was changed during a pause.
+File entries hold every copied path separated by NUL. Closing stdin shuts the backend
+down cleanly. Diagnostics belong on stderr, and must never include clipboard content.
 
-Error frames also report capture, persistence, and recovery problems, so they are
-not necessarily replies to the last command. Writes are serialized with the
-stdout mutex. Diagnostics belong on stderr, never on the protocol stream.
+### Zig backend (`src/`)
+- `main.zig` — arguments, JSON API frames and commands
+- `manager.zig` — history identity and order, eviction, pause, capture retries, batched saves
+- `pasteboard.zig` — all NSPasteboard access: capture, restore, change count
+- `clipboard.zig` — entry types and text classification
+- `persistence.zig` — JSON v4 history, atomic saves, single-process lock, quarantine
+- `image_storage.zig` — private image files, full-content comparison, scoped deletion
+- `ui.zig`, `command.zig` — interactive terminal mode
 
-### Zig Backend Modules
-- `main.zig` — arg parsing, CLI mode entry, JSON API event loop
-- `manager.zig` (`ClipboardManager`) — history identity/recency, pins, capture retries, batched persistence, deferred image deletion, background monitor
-- `clipboard.zig` — typed macOS capture/restore; AppleScript for text/images and native file restoration, with no fake labels or successful text fallbacks
-- `pasteboard.zig` — native NSPasteboard change count and file URL restoration
-- `config.zig` — polling intervals and limits for three profiles (default/balanced, lowPower, responsive)
-- `persistence.zig` — JSON v4 history, atomic saves, legacy loading/migration, corrupt-history quarantine
-- `image_storage.zig` — private durable images, complete byte comparison, safely scoped deletion
-- `ui.zig` — terminal display for CLI mode
-- `command.zig` — CLI command parsing
+Capture order is: private markers (skipped), files, text, images. Text beats an
+attached image unless it is only the image's address, because spreadsheets attach a
+rendering of the copied cells. Restoring records the change count of Clipz's own
+write so the monitor does not capture it again. Oversized content is reported once;
+other read failures retry a bounded number of times. `capture_mutex` is taken before
+`state_mutex`.
 
-### Clipboard Type Handling
-Capture inspects advertised clipboard representations: file URL or AppleScript
-alias (including legacy Clipz-restored files), PNG/JPEG/TIFF,
-then text (classified further as URL/color). Images are copied to durable storage.
-The stored type is authoritative during restoration. Failed asset reads and
-oversized content are errors, not placeholder entries.
-File restoration writes an `NSURL` with `NSPasteboard.writeObjects`, advertising
-`public.file-url` for Finder-compatible paste; never write a filename or alias
-as a substitute for a file URL.
+### Rust frontend (`gpui-app/src/`)
+- `app.rs` — `Clipz`, the state that outlives the popover. Everything that happens
+  outside it (backend frames, hotkey, icon clicks, app switches) arrives as an `Event`
+  on one channel; there is no polling
+- `backend.rs` — backend process and message parsing; drop a `Backend` off the UI thread
+- `popover.rs`, `settings_page.rs` — the view. The list is virtualized, so row height
+  is fixed (`ROW_HEIGHT`)
+- `entry.rs` — labels, search text and colors, derived once on the reader thread
+- `thumbnail.rs` — scaled images; never pass a file path to `img()`, gpui would keep the
+  full-size decode for the life of the app
+- `macos.rs` — status item, placement, frontmost app, ⌘V, login item
 
-### Rust Frontend (`gpui-app/src/main.rs`)
-- `BackendHandle` — owns the child process, pumps commands and messages on separate threads via `mpsc` channels
-- `BackendClient` — shared replaceable connection and visible error/restart/quit state
-- `AppState` — polls messages/events every 100 ms; restarts and quits on a worker thread with a bounded graceful shutdown
-- `MenuBarPopover` — history rendering, controls, and persistent error banner
-- `FileSystemAssets` — passes absolute image paths directly to gpui's `img()` for preview thumbnails
-- Keyboard navigation: arrow keys change `focused_index`, Enter selects the focused entry
-
-### Data Flow
-1. `ClipboardManager::monitorThread` captures on startup, then reads only changed pasteboard revisions; failed reads retry without acknowledgment
-2. `addEntry` promotes duplicates, enforces `max_entries` for unpinned history (default 10), schedules a save, and notifies
-3. `entries_changed_callback` in JSON API mode serialises and writes entries to stdout
-4. The frontend updates shared entries and calls `cx.notify()` to re-render;
-   capture/restore errors clear when that operation recovers. Other errors remain
-   visible until dismissed or restarted.
+Errors are kept per source and the most important one is shown. They change the menu
+bar icon (except capture errors) and never open the popover, apart from a shortcut
+that cannot be registered at launch.
 
 ### Persistence
-History uses `~/.clipz_history.json` v4 (`version`, `next_id`, `entries[]` with
-`id`, `content`, `timestamp` in seconds, `type`, `pinned`). The API reports
-timestamps in milliseconds. Versions 1–3 are accepted; future versions are
-preserved rather than overwritten. Malformed history is renamed to a `.corrupt-*`
-backup before starting an empty history.
-
-Images live in `~/Library/Application Support/Clipz/images`. Legacy `/tmp` images
-are copied on load, with source files retained for recovery. Missing assets stay
-in history. Image deletion follows a successful history save; failed saves keep
-the dirty flag and pending deletions. Shutdown flushes changes before exiting.
+History uses `~/.clipz_history.json` v4 (`version`, `next_id`, `entries[]` with `id`,
+`content`, `timestamp` in seconds, `type`, `pinned`). Versions 1–3 are accepted; newer
+ones are left alone. Malformed history is renamed to `.corrupt-*`. Images live in
+`~/Library/Application Support/Clipz/images`; legacy `/tmp` images are copied on load.
+Image deletion follows a successful history save.
 
 Tests must not use the real clipboard or HOME history. Use `ClipboardAccess`,
-`initWithPersistencePath`, and `ImageStore.root` with temporary directories. The
-JSON API integration harness substitutes `osascript`. Native pasteboard I/O and
-event-driven frontend dispatch are mostly deferred to milestone 3. File URL
-restoration is already native for correctness, with tests on unique pasteboards
-that never modify the general clipboard.
+`initWithPersistencePath`, unique pasteboards, or `HOME` plus `CLIPZ_PASTEBOARD`.

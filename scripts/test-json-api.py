@@ -1,24 +1,38 @@
 #!/usr/bin/env python3
-"""Exercise the real backend protocol with isolated history and fake osascript.
+"""Exercise the real backend with an isolated HOME and a private pasteboard.
 
-No test reads or writes the user's clipboard contents or real history. Native
-change-count polling still runs, but every AppleScript operation is intercepted.
-Native file restoration is tested separately on isolated pasteboards in
-src/pasteboard.zig; this harness must not select existing file entries.
+CLIPZ_PASTEBOARD points the backend at a uniquely named pasteboard, so these
+tests never read or write the user's clipboard or history.
 """
 
+import base64
 import json
 import os
 from pathlib import Path
 import selectors
+import struct
 import subprocess
 import tempfile
 import time
 import unittest
+import uuid
 
 
 ROOT = Path(__file__).resolve().parents[1]
 BACKEND = ROOT / "zig-out/bin/clipz"
+TEXT = "public.utf8-plain-text"
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+)
+JPEG = b"\xff\xd8\xfftest image"
+
+
+def tiff():
+    """A 1x1 grayscale TIFF."""
+    tags = [(256, 3, 1), (257, 3, 1), (258, 3, 8), (259, 3, 1), (262, 3, 1), (273, 4, 8), (278, 3, 1), (279, 4, 1)]
+    directory = struct.pack("<H", len(tags))
+    directory += b"".join(struct.pack("<HHII", tag, kind, 1, value) for tag, kind, value in tags)
+    return b"II\x2a\x00" + struct.pack("<I", 10) + b"\x80\x00" + directory + b"\x00" * 4
 
 
 class JsonApiTests(unittest.TestCase):
@@ -26,92 +40,72 @@ class JsonApiTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="api-test-", dir=ROOT / ".zig-cache")
         self.home = Path(self.temp.name)
         self.history = self.home / ".clipz_history.json"
+        self.pasteboard = f"clipz-test-{uuid.uuid4()}"
         self.process = None
-        self.selector = selectors.DefaultSelector()
-        self.buffer = b""
-        self.messages = []
-        fake = self.home / "osascript"
-        fake.write_text(
-            "#!/usr/bin/env python3\n"
-            "import os, pathlib, sys\n"
-            "script = sys.argv[2]\n"
-            "home = pathlib.Path(os.environ['HOME'])\n"
-            "restored = home / 'alias-restored'\n"
-            "if 'clipboard info' in script:\n"
-            "    if (home / 'fail-capture').exists():\n"
-            "        sys.exit(1)\n"
-            "    fmt = os.environ.get('CLIPZ_TEST_FORMAT', 'text')\n"
-            "    if fmt == 'file' and restored.exists():\n"
-            "        fmt = 'alias' if 'clipboard info for alias' in script else 'text'\n"
-            "    print(fmt)\n"
-            "elif 'return POSIX path of (get the clipboard as alias)' in script:\n"
-            "    print(home / 'teachers.csv')\n"
-            "elif 'return POSIX path of (get the clipboard as «class furl»)' in script:\n"
-            "    if restored.exists():\n"
-            "        sys.exit(1)\n"
-            "    print(home / 'teachers.csv')\n"
-            "elif 'on run argv' in script:\n"
-            "    signatures = {'PNG': b'\\x89PNG\\r\\n\\x1a\\n',"
-            " 'JPEG': b'\\xff\\xd8\\xff', 'TIFF': b'II\\x2a\\x00'}\n"
-            "    pathlib.Path(sys.argv[3]).write_bytes(signatures[sys.argv[4]] + b'test image')\n"
-            "    print('success')\n"
-            "elif 'return \"success\"' in script:\n"
-            "    if 'as alias)' in script:\n"
-            "        restored.touch()\n"
-            "    print('success')\n"
-            "else:\n"
-            "    if restored.exists():\n"
-            "        sys.exit(1)\n"
-            "    print('captured-on-startup')\n"
-        )
-        fake.chmod(0o700)
 
     def tearDown(self):
         if self.process is not None:
-            if self.process.poll() is None:
-                self.process.kill()
-                self.process.wait()
-            self.process.stdin.close()
-            self.process.stdout.close()
-        self.selector.close()
+            self.close()
+        self.script("board.releaseGlobally")
         self.temp.cleanup()
 
-    def start(self, image_format=None):
-        if self.process is not None:
-            self.assertIsNotNone(self.process.poll(), "Previous backend must exit before restart")
-            self.selector.unregister(self.process.stdout)
-            self.process.stdin.close()
-            self.process.stdout.close()
-            self.buffer = b""
-        env = dict(os.environ, HOME=str(self.home))
-        env["PATH"] = str(self.home) + os.pathsep + env["PATH"]
-        if image_format is not None:
-            env["CLIPZ_TEST_FORMAT"] = image_format
-        else:
-            env.pop("CLIPZ_TEST_FORMAT", None)
-        self.process = subprocess.Popen(
-            [str(BACKEND), "--json-api", "--low-power"],
+    def script(self, body):
+        source = (
+            "ObjC.import('AppKit');"
+            f"const board = $.NSPasteboard.pasteboardWithName('{self.pasteboard}');"
+            f"{body};"
+        )
+        subprocess.run(["osascript", "-l", "JavaScript"], input=source.encode(), check=True, capture_output=True)
+
+    def copy(self, representations):
+        body = "board.clearContents;"
+        for name, data in representations.items():
+            encoded = base64.b64encode(data).decode()
+            body += (
+                f"board.setDataForType($.NSData.alloc.initWithBase64EncodedStringOptions('{encoded}', 0),"
+                f" '{name}');"
+            )
+        self.script(body)
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.wait()
+        self.selector.close()
+        self.process.stdin.close()
+        self.process.stdout.close()
+
+    def spawn(self, *args):
+        env = dict(os.environ, HOME=str(self.home), CLIPZ_PASTEBOARD=self.pasteboard)
+        return subprocess.Popen(
+            [str(BACKEND), "--json-api", *args, "--low-power"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             env=env,
         )
+
+    def start(self, *args):
+        if self.process is not None:
+            self.assertIsNotNone(self.process.poll(), "Previous backend must exit before restart")
+            self.close()
+        self.buffer = b""
+        self.process = self.spawn(*args)
+        self.selector = selectors.DefaultSelector()
         self.selector.register(self.process.stdout, selectors.EVENT_READ)
         self.assertEqual(self.read_message()["type"], "ready")
+        return self.read_message()
 
-    def read_message(self):
-        deadline = time.monotonic() + 10
+    def read_message(self, timeout=10):
+        deadline = time.monotonic() + timeout
         while b"\n" not in self.buffer:
             remaining = deadline - time.monotonic()
-            self.assertGreater(remaining, 0, "Timed out waiting for a JSON frame")
-            self.assertTrue(self.selector.select(remaining), "Backend did not respond")
+            self.assertTrue(remaining > 0 and self.selector.select(remaining), "Timed out waiting for a frame")
             data = os.read(self.process.stdout.fileno(), 65536)
             self.assertTrue(data, f"Backend closed stdout; exit={self.process.poll()}")
             self.buffer += data
         line, self.buffer = self.buffer.split(b"\n", 1)
-        message = json.loads(line)
-        self.messages.append(message)
-        return message
+        return json.loads(line)
 
     def wait_for(self, predicate):
         for _ in range(100):
@@ -119,6 +113,10 @@ class JsonApiTests(unittest.TestCase):
             if predicate(message):
                 return message
         self.fail("Too many messages without the expected response")
+
+    def wait_for_current(self):
+        entries = self.wait_for(lambda m: m["type"] == "entries" and any(e["isCurrent"] for e in m["data"]))
+        return entries["data"]
 
     def send(self, command):
         self.process.stdin.write((command + "\n").encode())
@@ -132,112 +130,120 @@ class JsonApiTests(unittest.TestCase):
         self.history.write_text(json.dumps({"version": 4, "next_id": 10, "entries": entries}))
 
     @staticmethod
-    def entry(entry_id, content, kind="text"):
-        return {"id": entry_id, "content": content, "timestamp": 1, "type": kind, "pinned": False}
+    def entry(entry_id, content, kind="text", pinned=False):
+        return {"id": entry_id, "content": content, "timestamp": 1, "type": kind, "pinned": pinned}
 
-    def test_startup_capture_and_quit_flush_pending_selection(self):
-        self.seed([self.entry(1, "saved-before-startup")])
+    def test_selection_answers_once_restores_text_and_is_flushed_by_quit(self):
+        text = "\x1b[31mline one\nline two\x1b[0m"
+        self.seed([self.entry(1, text)])
+        self.copy({TEXT: b"captured on startup"})
         self.start()
-        entries = self.wait_for(
-            lambda m: m["type"] == "entries"
-            and any(e["content"] == "captured-on-startup" for e in m["data"])
-        )
-        self.assertTrue(entries["data"][0]["isCurrent"])
-        # Selection happens within the 30-second batch window. Quit must flush it.
+        self.assertEqual(self.wait_for_current()[0]["content"], "captured on startup")
         self.send("select-entry-id:1")
-        self.wait_for(lambda m: m["type"] == "select-success")
+        self.assertEqual(self.read_message(), {"type": "select-success", "id": 1})
+        self.assertEqual(self.read_message()["data"][0]["id"], 1)
+        # Clipz must not capture its own write or repeat the history.
+        with self.assertRaises(AssertionError):
+            self.read_message(timeout=0.8)
         self.quit()
-        saved = json.loads(self.history.read_text())
-        self.assertEqual(saved["entries"][-1]["id"], 1)
-        self.assertEqual(len(saved["entries"]), 2)
+        saved = json.loads(self.history.read_text())["entries"]
+        self.assertEqual([e["id"] for e in saved], [10, 1])
+        # The pasteboard outlives the backend; a fresh history captures it back.
+        self.history.unlink()
+        self.start()
+        self.assertEqual(self.wait_for_current()[0]["content"], text)
+        self.quit()
 
-    def test_missing_image_reports_error_not_success(self):
+    def test_failed_selection_and_bad_commands_report_errors(self):
         self.seed([self.entry(1, str(self.home / "missing.png"), "image")])
         self.start()
-        self.wait_for(lambda m: m["type"] == "entries")
-        self.send("select-entry-id:1")
-        failure = self.wait_for(lambda m: m["type"] in ("error", "select-success"))
-        self.assertEqual(failure["type"], "error")
-        self.assertEqual(failure["source"], "restore")
-        self.assertIn("missing", failure["message"])
+        cases = {
+            "select-entry-id:1": ("restore", "missing"),
+            "select-entry-id:99": ("restore", "no longer"),
+            "remove-entry-id:x": ("command", "Invalid"),
+            "nonsense": ("command", "Unknown"),
+            "x" * 5000: ("command", "too long"),
+        }
+        for command, (source, message) in cases.items():
+            self.send(command)
+            failure = self.read_message()
+            self.assertEqual((failure["type"], failure["source"]), ("error", source))
+            self.assertIn(message, failure["message"])
         self.quit()
 
-    def test_legacy_alias_capture_retains_file_identity_without_false_error(self):
-        (self.home / "teachers.csv").write_text("test file\n")
-        self.seed([self.entry(1, str(self.home / "teachers.csv"), "file")])
-        # Aliases from other apps/older Clipz versions remain readable. File
-        # restoration now uses native URLs and is tested on isolated pasteboards
-        # in Zig, never by writing to the general clipboard in this harness.
-        (self.home / "alias-restored").touch()
-        self.start("file")
-        recaptured = self.wait_for(lambda m: m["type"] in ("entries", "error"))
-        self.assertEqual(recaptured["type"], "entries")
-        self.assertEqual(len(recaptured["data"]), 1)
-        self.assertEqual(recaptured["data"][0]["id"], 1)
-        self.assertEqual(recaptured["data"][0]["type"], "file")
-        self.assertTrue(recaptured["data"][0]["isCurrent"])
-        self.quit()
-
-    def test_capture_warning_resolves_after_successful_retry(self):
-        failure_flag = self.home / "fail-capture"
-        failure_flag.touch()
+    def test_oversized_copy_warns_once_until_the_next_copy(self):
+        self.copy({TEXT: b"x" * 1100000})
         self.start()
-        failure = self.wait_for(lambda m: m["type"] == "error")
-        self.assertEqual(failure["source"], "capture")
-        self.assertIn("capture", failure["message"])
-        failure_flag.unlink()
-        recovered = self.wait_for(lambda m: m["type"] == "error-resolved")
-        self.assertEqual(recovered["source"], "capture")
-        self.assertTrue(any(m["type"] == "entries" for m in self.messages))
+        self.assertEqual(self.read_message()["source"], "capture")
+        self.copy({TEXT: b"small"})
+        remaining = [self.read_message(), self.read_message()]
+        self.assertEqual({m["type"] for m in remaining}, {"entries", "error-resolved"})
+        self.quit()
+
+    def test_pause_and_limits_are_applied_at_startup_and_live(self):
+        self.seed([self.entry(i, f"old {i}") for i in range(1, 6)])
+        self.copy({TEXT: b"private"})
+        self.assertEqual(len(self.start("--paused", "--max-entries=3")["data"]), 3)
+        self.send("max-entries:2")
+        self.assertEqual(len(self.read_message()["data"]), 2)
+        self.send("resume")
+        self.send("get-entries")
+        self.read_message()
+        self.copy({TEXT: b"public"})
+        self.send("capture")
+        self.assertEqual([e["content"] for e in self.wait_for_current()], ["public", "old 5"])
+        self.send("expire-days:1")
+        self.assertEqual([e["content"] for e in self.read_message()["data"]], ["public"])
+        self.quit()
+
+    def test_history_belongs_to_one_process(self):
+        self.start()
+        other = self.spawn()
+        output, _ = other.communicate(timeout=10)
+        self.assertEqual(other.returncode, 1)
+        self.assertIn("Another copy", json.loads(output)["message"])
         self.quit()
 
     def test_corrupt_history_is_preserved_and_reported(self):
         damaged = b'{"entries": broken'
         self.history.write_bytes(damaged)
-        self.start()
-        failure = self.wait_for(lambda m: m["type"] == "error")
+        failure = self.start()
+        self.assertEqual(failure["source"], "recovery")
         self.assertIn("preserved", failure["message"])
-        self.wait_for(lambda m: m["type"] == "entries")
+        self.copy({TEXT: b"new"})
+        self.wait_for_current()
         self.quit()
         backups = list(self.home.glob(".clipz_history.json.corrupt*"))
-        self.assertTrue(backups)
         self.assertEqual(backups[0].read_bytes(), damaged)
         self.assertEqual(json.loads(self.history.read_text())["version"], 4)
 
-    def check_image_capture(self, image_format, extension, signature):
-        self.start(image_format)
-        entries = self.wait_for(lambda m: m["type"] == "entries" and len(m["data"]) > 0)
-        entry = entries["data"][0]
-        self.assertEqual(entry["type"], "image")
-        path = Path(entry["content"])
-        self.assertEqual(path.parent, self.home / "Library/Application Support/Clipz/images")
-        self.assertEqual(path.suffix, extension)
-        self.assertTrue(path.read_bytes().startswith(signature))
-        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
-        self.quit()
-        self.assertEqual(json.loads(self.history.read_text())["entries"][0]["content"], str(path))
+    def test_images_are_private_durable_and_deduplicated(self):
+        images = self.home / "Library/Application Support/Clipz/images"
+        for kind, data, extension, signature in (
+            ("public.png", PNG, ".png", PNG),
+            ("public.jpeg", JPEG, ".jpg", JPEG),
+            ("public.tiff", tiff(), ".png", b"\x89PNG"),
+        ):
+            with self.subTest(kind):
+                self.history.unlink(missing_ok=True)
+                self.copy({kind: data})
+                self.start()
+                entry = self.wait_for_current()[0]
+                self.assertEqual(entry["type"], "image")
+                path = Path(entry["content"])
+                self.assertEqual((path.parent, path.suffix), (images, extension))
+                self.assertTrue(path.read_bytes().startswith(signature))
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(images.stat().st_mode & 0o777, 0o700)
+                self.quit()
 
-        # Startup recaptures identical bytes into a fresh file. Dedup must reuse
-        # the existing ID and delete only the new, unreferenced capture.
-        self.start(image_format)
-        reloaded = self.wait_for(
-            lambda m: m["type"] == "entries" and any(e["isCurrent"] for e in m["data"])
-        )
-        self.assertEqual(len(reloaded["data"]), 1)
-        self.assertEqual(reloaded["data"][0]["id"], entry["id"])
-        self.assertEqual(reloaded["data"][0]["content"], str(path))
-        self.quit()
-        self.assertEqual(list(path.parent.iterdir()), [path])
-
-    def test_png_capture_is_durable_and_deduplicates_on_restart(self):
-        self.check_image_capture("PNG", ".png", b"\x89PNG\r\n\x1a\n")
-
-    def test_jpeg_capture_preserves_encoding(self):
-        self.check_image_capture("JPEG", ".jpg", b"\xff\xd8\xff")
-
-    def test_tiff_capture_preserves_encoding(self):
-        self.check_image_capture("TIFF", ".tiff", b"II\x2a\x00")
+                # Restarting captures the same bytes into a new file, which must go.
+                self.start()
+                current = self.wait_for_current()
+                self.assertEqual([(e["id"], e["content"]) for e in current], [(entry["id"], str(path))])
+                self.quit()
+                self.assertEqual(list(images.iterdir()), [path])
+                path.unlink()
 
 
 if __name__ == "__main__":

@@ -1,14 +1,9 @@
 const std = @import("std");
 const clipboard = @import("clipboard.zig");
-const ui = @import("ui.zig");
 const persistence = @import("persistence.zig");
 const config = @import("config.zig");
 const image_storage = @import("image_storage.zig");
 const pasteboard = @import("pasteboard.zig");
-
-pub const ClipboardManagerError = error{
-    InvalidIndex,
-};
 
 pub const ClipboardEntry = struct {
     id: u64,
@@ -52,18 +47,20 @@ pub const ClipboardAccess = struct {
     context: ?*anyopaque = null,
     revision: *const fn (?*anyopaque) ?i64 = systemRevision,
     read: *const fn (?*anyopaque, std.mem.Allocator, config.Config) anyerror!clipboard.ClipboardContent = systemRead,
-    write: *const fn (?*anyopaque, std.mem.Allocator, []const u8, clipboard.ClipboardType) anyerror!void = systemWrite,
+    write: *const fn (?*anyopaque, std.mem.Allocator, []const u8, clipboard.ClipboardType) anyerror!i64 = systemWrite,
 
     fn systemRevision(_: ?*anyopaque) ?i64 {
         return pasteboard.getChangeCount();
     }
 
     fn systemRead(_: ?*anyopaque, allocator: std.mem.Allocator, cfg: config.Config) !clipboard.ClipboardContent {
-        return clipboard.getContentWithConfig(allocator, cfg);
+        const root = try image_storage.imageDir(allocator);
+        defer allocator.free(root);
+        return pasteboard.read(allocator, cfg, .{ .root = root });
     }
 
-    fn systemWrite(_: ?*anyopaque, allocator: std.mem.Allocator, content: []const u8, entry_type: clipboard.ClipboardType) !void {
-        return clipboard.setContentWithType(allocator, content, entry_type);
+    fn systemWrite(_: ?*anyopaque, allocator: std.mem.Allocator, content: []const u8, entry_type: clipboard.ClipboardType) !i64 {
+        return pasteboard.write(allocator, content, entry_type);
     }
 };
 
@@ -71,14 +68,29 @@ const CaptureState = struct {
     acknowledged_revision: ?i64 = null,
     failed_revision: ?i64 = null,
     failures: u32 = 0,
+
+    fn acknowledge(self: *CaptureState, revision: ?i64) void {
+        self.acknowledged_revision = revision;
+        self.failures = 0;
+    }
 };
+
+/// Apps that promise clipboard data lazily can fail briefly; a source that is
+/// still failing after this many polls is not going to recover.
+const max_capture_attempts = 10;
+const expiry_check_interval = 60;
 
 pub const ClipboardManager = struct {
     entries: std.ArrayList(ClipboardEntry),
     allocator: std.mem.Allocator,
-    max_entries: usize,
     next_entry_id: u64,
     current_entry_id: ?u64 = null,
+    /// Change count of Clipz's own last write, which needs no capture.
+    own_revision: ?i64 = null,
+    last_expiry_check: i64 = 0,
+    capture_state: CaptureState = .{},
+    // Held for a whole capture; always taken before state_mutex.
+    capture_mutex: std.Thread.Mutex = .{},
     clipboard_access: ClipboardAccess = .{},
     image_store: image_storage.ImageStore,
     // Image deletion must follow a successful save, never precede it.
@@ -88,6 +100,7 @@ pub const ClipboardManager = struct {
     monitor_thread: ?std.Thread = null,
     should_monitor: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     persistence: persistence.Persistence,
+    history_lock: ?std.fs.File = null,
     // Batched persistence fields
     dirty_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     last_save_time: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
@@ -98,12 +111,15 @@ pub const ClipboardManager = struct {
     entries_changed_callback: ?*const fn (*ClipboardManager) void = null,
     error_callback: ?*const fn (*ClipboardManager, anyerror) void = null,
     capture_recovered_callback: ?*const fn (*ClipboardManager) void = null,
-    // Mutex for thread-safe stdout writes (used in JSON API mode)
-    stdout_mutex: std.Thread.Mutex = .{},
 
-    pub fn initWithConfig(allocator: std.mem.Allocator, cfg: config.Config) !ClipboardManager {
+    /// Opens the user's history, refusing to share it with another process.
+    pub fn initLocked(allocator: std.mem.Allocator, cfg: config.Config) !ClipboardManager {
         const pers = try persistence.Persistence.init(allocator);
-        return initWithConfigAndPersistence(allocator, cfg, pers);
+        const lock = try pers.acquireLock(allocator);
+        errdefer lock.close();
+        var manager = try initWithConfigAndPersistence(allocator, cfg, pers);
+        manager.history_lock = lock;
+        return manager;
     }
 
     pub fn initWithPersistencePath(allocator: std.mem.Allocator, cfg: config.Config, persistence_path: []const u8) !ClipboardManager {
@@ -117,7 +133,6 @@ pub const ClipboardManager = struct {
         var manager = ClipboardManager{
             .entries = .empty,
             .allocator = allocator,
-            .max_entries = @max(1, cfg.max_entries),
             .next_entry_id = 1,
             .persistence = pers,
             .image_store = .{ .root = image_root },
@@ -151,38 +166,15 @@ pub const ClipboardManager = struct {
         for (self.pending_image_deletions.items) |path| self.allocator.free(path);
         self.pending_image_deletions.deinit(self.allocator);
         self.allocator.free(self.image_store.root);
+        if (self.history_lock) |lock| lock.close();
     }
 
     fn loadFromPersistence(self: *ClipboardManager) !void {
-        var loaded_result = try self.persistence.loadEntries(self.allocator);
-        defer {
-            for (loaded_result.entries.items) |entry| {
-                entry.free(self.allocator);
-            }
-            loaded_result.entries.deinit(self.allocator);
-        }
-
-        while (countUnpinned(loaded_result.entries.items) > self.max_entries) {
-            const eviction_index = findOldestUnpinnedEntry(loaded_result.entries.items) orelse break;
-            const removed = loaded_result.entries.orderedRemove(eviction_index);
-            self.retireEntryLocked(removed);
-            self.dirty_flag.store(true, .release);
-        }
-
-        for (loaded_result.entries.items) |entry| {
-            const content_copy = try self.allocator.dupe(u8, entry.content);
-            errdefer self.allocator.free(content_copy);
-            const new_entry = ClipboardEntry{
-                .id = entry.id,
-                .content = content_copy,
-                .timestamp = entry.timestamp,
-                .entry_type = entry.entry_type,
-                .pinned = entry.pinned,
-            };
-            try self.entries.append(self.allocator, new_entry);
-        }
+        const loaded_result = try self.persistence.loadEntries(self.allocator);
+        self.entries = loaded_result.entries;
         self.next_entry_id = loaded_result.next_entry_id;
         if (self.next_entry_id == 0) self.next_entry_id = 1;
+        if (self.evictLocked()) self.dirty_flag.store(true, .release);
         if (loaded_result.needs_save) self.dirty_flag.store(true, .release);
         if (loaded_result.recovered_corrupt_history) self.pending_error = error.CorruptHistoryRecovered;
     }
@@ -190,13 +182,13 @@ pub const ClipboardManager = struct {
     fn saveToPersistenceLocked(self: *ClipboardManager) !void {
         try self.persistence.saveEntries(self.allocator, self.entries.items, self.next_entry_id);
         for (self.pending_image_deletions.items) |path| {
-            var referenced = false;
-            for (self.entries.items) |entry| {
-                if (std.mem.eql(u8, entry.content, path)) {
-                    referenced = true;
-                    break;
+            // Files copied from Clipz's own folder are listed by path in file entries.
+            const referenced = search: for (self.entries.items) |entry| {
+                var paths = std.mem.splitScalar(u8, entry.content, clipboard.path_separator);
+                while (paths.next()) |candidate| {
+                    if (std.mem.eql(u8, candidate, path)) break :search true;
                 }
-            }
+            } else false;
             if (!referenced) self.image_store.delete(path) catch {};
             self.allocator.free(path);
         }
@@ -228,13 +220,7 @@ pub const ClipboardManager = struct {
 
     fn notifyEntriesChanged(self: *ClipboardManager) void {
         if (self.entries_changed_callback) |callback| {
-            self.stdout_mutex.lock();
-            defer self.stdout_mutex.unlock();
             callback(self);
-        } else {
-            // CLI mode only — don't pollute stdout in JSON API mode
-            ui.printEntries(self);
-            std.debug.print("> ", .{});
         }
     }
 
@@ -269,19 +255,11 @@ pub const ClipboardManager = struct {
 
         const entry = try ClipboardEntry.create(self.allocator, self.next_entry_id, clipboard_content.content, clipboard_content.type);
         errdefer entry.free(self.allocator);
-        try self.entries.ensureUnusedCapacity(self.allocator, 1);
+        try self.entries.append(self.allocator, entry);
         self.next_entry_id +%= 1;
         if (self.next_entry_id == 0) self.next_entry_id = 1;
-
-        // Pins are retained separately from the rolling unpinned history budget.
-        while (countUnpinned(self.entries.items) >= self.max_entries) {
-            const eviction_index = self.findOldestUnpinnedIndex() orelse break;
-            const oldest = self.entries.orderedRemove(eviction_index);
-            self.retireEntryLocked(oldest);
-        }
-
-        self.entries.appendAssumeCapacity(entry);
         self.current_entry_id = entry.id;
+        _ = self.evictLocked();
 
         // Mark as dirty for batched persistence
         self.dirty_flag.store(true, .release);
@@ -302,6 +280,67 @@ pub const ClipboardManager = struct {
         return true;
     }
 
+    /// Pins are retained separately from the rolling history budget, and the
+    /// actual clipboard entry is never evicted.
+    fn evictLocked(self: *ClipboardManager) bool {
+        var excess = countUnpinned(self.entries.items) -| @max(1, self.config.max_entries);
+        const cutoff = if (self.config.expire_seconds > 0) std.time.timestamp() - self.config.expire_seconds else std.math.minInt(i64);
+        var kept: usize = 0;
+        for (self.entries.items) |entry| {
+            const evictable = !entry.pinned and self.current_entry_id != entry.id;
+            if (evictable and (excess > 0 or entry.timestamp < cutoff)) {
+                excess -|= 1;
+                self.retireEntryLocked(entry);
+            } else {
+                self.entries.items[kept] = entry;
+                kept += 1;
+            }
+        }
+        defer self.entries.items.len = kept;
+        return kept != self.entries.items.len;
+    }
+
+    fn evictAndNotify(self: *ClipboardManager) void {
+        self.state_mutex.lock();
+        const changed = self.evictLocked();
+        if (changed) {
+            self.dirty_flag.store(true, .release);
+            self.forceSavePersistenceLocked();
+        }
+        self.state_mutex.unlock();
+        if (changed) self.notifyEntriesChanged();
+    }
+
+    pub fn setMaxEntries(self: *ClipboardManager, max_entries: usize) void {
+        self.state_mutex.lock();
+        self.config.max_entries = max_entries;
+        self.state_mutex.unlock();
+        self.evictAndNotify();
+    }
+
+    pub fn setExpiry(self: *ClipboardManager, seconds: i64) void {
+        self.state_mutex.lock();
+        self.config.expire_seconds = seconds;
+        self.state_mutex.unlock();
+        self.evictAndNotify();
+    }
+
+    /// Whatever was copied before pausing is still captured; whatever is copied
+    /// while paused never is, even after resuming.
+    pub fn setPaused(self: *ClipboardManager, paused: bool) void {
+        if (paused) self.captureNow();
+        self.capture_mutex.lock();
+        defer self.capture_mutex.unlock();
+        if (self.config.paused and !paused) {
+            const revision = self.clipboard_access.revision(self.clipboard_access.context);
+            if (revision != self.capture_state.acknowledged_revision) {
+                self.capture_state.acknowledge(revision);
+                _ = self.clearCurrent(revision);
+            }
+        }
+        self.config.paused = paused;
+    }
+
     fn countUnpinned(entries: []const ClipboardEntry) usize {
         var count: usize = 0;
         for (entries) |entry| {
@@ -320,8 +359,6 @@ pub const ClipboardManager = struct {
 
     fn reportError(self: *ClipboardManager, err: anyerror) void {
         if (self.error_callback) |callback| {
-            self.stdout_mutex.lock();
-            defer self.stdout_mutex.unlock();
             callback(self, err);
         } else {
             std.debug.print("Clipboard error: {s}\n", .{@errorName(err)});
@@ -339,14 +376,7 @@ pub const ClipboardManager = struct {
 
         // Save if dirty and enough time has passed (configurable interval)
         if (self.dirty_flag.load(.acquire) and (now - last_save >= self.config.batch_save_interval)) {
-            self.last_save_attempt = now;
-            self.saveToPersistenceLocked() catch |err| {
-                std.debug.print("Failed to save clipboard history: {}\n", .{err});
-                self.pending_error = error.HistorySaveFailed;
-                return;
-            };
-            self.dirty_flag.store(false, .release);
-            self.last_save_time.store(now, .release);
+            self.forceSavePersistenceLocked();
         }
     }
 
@@ -396,23 +426,31 @@ pub const ClipboardManager = struct {
         var snapshot = std.ArrayList(DisplayEntrySnapshot){};
         errdefer freeDisplayEntriesSnapshot(allocator, &snapshot);
 
-        for (0..self.entries.items.len) |display_index| {
-            const real_index = self.getRealIndexForDisplayPositionLocked(display_index) orelse continue;
-            const entry = self.entries.items[real_index];
-            const content_copy = try allocator.dupe(u8, entry.content);
-            errdefer allocator.free(content_copy);
-
-            try snapshot.append(allocator, .{
-                .id = entry.id,
-                .content = content_copy,
-                .timestamp = entry.timestamp,
-                .entry_type = entry.entry_type,
-                .pinned = entry.pinned,
-                .is_current = self.current_entry_id == entry.id,
-            });
+        // Most recent first, then pins, then the rest.
+        const entries = self.entries.items;
+        try snapshot.ensureTotalCapacity(allocator, entries.len);
+        if (entries.len == 0) return snapshot;
+        try self.appendSnapshot(allocator, &snapshot, entries[entries.len - 1]);
+        for ([_]bool{ true, false }) |pinned| {
+            var index = entries.len - 1;
+            while (index > 0) {
+                index -= 1;
+                if (entries[index].pinned == pinned) try self.appendSnapshot(allocator, &snapshot, entries[index]);
+            }
         }
 
         return snapshot;
+    }
+
+    fn appendSnapshot(self: *ClipboardManager, allocator: std.mem.Allocator, snapshot: *std.ArrayList(DisplayEntrySnapshot), entry: ClipboardEntry) !void {
+        snapshot.appendAssumeCapacity(.{
+            .id = entry.id,
+            .content = try allocator.dupe(u8, entry.content),
+            .timestamp = entry.timestamp,
+            .entry_type = entry.entry_type,
+            .pinned = entry.pinned,
+            .is_current = self.current_entry_id == entry.id,
+        });
     }
 
     pub fn freeDisplayEntriesSnapshot(allocator: std.mem.Allocator, snapshot: *std.ArrayList(DisplayEntrySnapshot)) void {
@@ -420,50 +458,6 @@ pub const ClipboardManager = struct {
             entry.free(allocator);
         }
         snapshot.deinit(allocator);
-    }
-
-    fn getRealIndexForDisplayPositionLocked(self: *const ClipboardManager, display_index: usize) ?usize {
-        if (display_index >= self.entries.items.len) return null;
-        if (self.entries.items.len == 0) return null;
-
-        const current_index = self.entries.items.len - 1;
-        if (display_index == 0) return current_index;
-
-        var display_cursor: usize = 1;
-        var offset: usize = 1;
-        while (offset <= current_index) : (offset += 1) {
-            const real_index = current_index - offset;
-            const entry = self.entries.items[real_index];
-            if (entry.pinned) {
-                if (display_cursor == display_index) return real_index;
-                display_cursor += 1;
-            }
-        }
-
-        offset = 1;
-        while (offset <= current_index) : (offset += 1) {
-            const real_index = current_index - offset;
-            const entry = self.entries.items[real_index];
-            if (!entry.pinned) {
-                if (display_cursor == display_index) return real_index;
-                display_cursor += 1;
-            }
-        }
-
-        return null;
-    }
-
-    fn findOldestUnpinnedIndex(self: *const ClipboardManager) ?usize {
-        return findOldestUnpinnedEntry(self.entries.items);
-    }
-
-    fn findOldestUnpinnedEntry(entries: []const ClipboardEntry) ?usize {
-        for (entries, 0..) |entry, index| {
-            if (!entry.pinned) {
-                return index;
-            }
-        }
-        return null;
     }
 
     fn findRealIndexByIdLocked(self: *ClipboardManager, entry_id: u64) ?usize {
@@ -495,13 +489,21 @@ pub const ClipboardManager = struct {
         const access = self.clipboard_access;
         const revision = access.revision(access.context);
         if (revision != null and revision == state.acknowledged_revision) return;
+        if (revision != state.failed_revision) {
+            state.failed_revision = revision;
+            state.failures = 0;
+        }
+        if (self.isOwnRevision(revision)) return state.acknowledge(revision);
 
         const content = access.read(access.context, self.allocator, self.config) catch |err| {
             if (!self.clearCurrent(revision)) return;
-            if (err == error.NoClipboardContent) {
-                state.acknowledged_revision = revision;
-                state.failures = 0;
-                return;
+            switch (err) {
+                error.NoClipboardContent, error.PrivateContent => return state.acknowledge(revision),
+                // Reading again cannot help, so report it once and move on.
+                error.ContentTooLarge => state.acknowledged_revision = revision,
+                else => if (state.failures + 1 >= max_capture_attempts) {
+                    state.acknowledged_revision = revision;
+                },
             }
             return err;
         };
@@ -522,36 +524,45 @@ pub const ClipboardManager = struct {
             return err;
         };
         self.state_mutex.unlock();
-        state.acknowledged_revision = revision;
-        state.failures = 0;
+        state.acknowledge(revision);
         if (changed) self.notifyEntriesChanged();
     }
 
+    fn isOwnRevision(self: *ClipboardManager, revision: ?i64) bool {
+        self.state_mutex.lock();
+        defer self.state_mutex.unlock();
+        return revision != null and revision == self.own_revision;
+    }
+
+    /// Checks the clipboard immediately instead of waiting for the next poll.
+    pub fn captureNow(self: *ClipboardManager) void {
+        self.capture_mutex.lock();
+        defer self.capture_mutex.unlock();
+        if (self.config.paused) return;
+
+        const state = &self.capture_state;
+        const was_failing = state.failures != 0;
+        self.captureOnce(state) catch |err| {
+            if (state.failures == 0) self.reportError(err);
+            state.failures += 1;
+        };
+        if (was_failing and state.failures == 0) {
+            if (self.capture_recovered_callback) |callback| callback(self);
+        }
+    }
+
     fn monitorThread(self: *ClipboardManager) void {
-        var state = CaptureState{};
         while (self.should_monitor.load(.acquire)) {
-            const was_failing = state.failures != 0;
-            self.captureOnce(&state) catch |err| {
-                const revision = self.clipboard_access.revision(self.clipboard_access.context);
-                if (state.failures == 0 or state.failed_revision != revision) {
-                    self.reportError(err);
-                    state.failures = 0;
-                }
-                state.failed_revision = revision;
-                state.failures = @min(state.failures + 1, 20);
-            };
-            if (was_failing and state.failures == 0) {
-                if (self.capture_recovered_callback) |callback| {
-                    self.stdout_mutex.lock();
-                    defer self.stdout_mutex.unlock();
-                    callback(self);
-                }
+            self.captureNow();
+            const now = std.time.timestamp();
+            if (now - self.last_expiry_check >= expiry_check_interval) {
+                self.last_expiry_check = now;
+                self.evictAndNotify();
             }
             // Check the save deadline even when the clipboard is idle or failing.
             self.trySavePersistence();
             self.notifyPendingError();
-            const delay_ms = @min(self.config.max_poll_interval, self.config.min_poll_interval + state.failures * 50);
-            std.Thread.sleep(delay_ms * std.time.ns_per_ms);
+            std.Thread.sleep(self.config.poll_interval * std.time.ns_per_ms);
         }
     }
 
@@ -561,42 +572,14 @@ pub const ClipboardManager = struct {
         self.should_monitor.store(true, .release);
         errdefer self.should_monitor.store(false, .release);
         self.monitor_thread = try std.Thread.spawn(.{}, monitorThread, .{self});
-        std.debug.print("\nMonitoring clipboard in background...\n", .{});
-        std.debug.print("> ", .{});
     }
 
     pub fn stopMonitoring(self: *ClipboardManager) void {
         if (self.monitor_thread) |thread| {
-            std.debug.print("Signaling monitor thread to stop...\n", .{});
             self.should_monitor.store(false, .release);
-
-            std.debug.print("Waiting for monitor thread to join...\n", .{});
             thread.join();
             self.monitor_thread = null;
-            std.debug.print("Monitor thread stopped successfully.\n", .{});
         }
-    }
-
-    fn selectRealIndexLocked(self: *ClipboardManager, real_index: usize) !void {
-        const entry = self.entries.items[real_index];
-        const access = self.clipboard_access;
-        try access.write(access.context, self.allocator, entry.content, entry.entry_type);
-        _ = self.promoteEntryLocked(real_index);
-    }
-
-    pub fn selectEntry(self: *ClipboardManager, index: usize) !void {
-        {
-            self.state_mutex.lock();
-            defer self.state_mutex.unlock();
-
-            if (index == 0 or index > self.entries.items.len) return error.InvalidIndex;
-
-            const real_index = self.getRealIndexForDisplayPositionLocked(index - 1) orelse {
-                return error.InvalidIndex;
-            };
-            try self.selectRealIndexLocked(real_index);
-        }
-        ui.printEntries(self);
     }
 
     pub fn selectEntryById(self: *ClipboardManager, entry_id: u64) !void {
@@ -604,12 +587,21 @@ pub const ClipboardManager = struct {
         defer self.state_mutex.unlock();
 
         const real_index = self.findRealIndexByIdLocked(entry_id) orelse {
-            return error.InvalidIndex;
+            return error.UnknownEntry;
         };
-        try self.selectRealIndexLocked(real_index);
+        const entry = self.entries.items[real_index];
+        const access = self.clipboard_access;
+        self.own_revision = try access.write(access.context, self.allocator, entry.content, entry.entry_type);
+        _ = self.promoteEntryLocked(real_index);
     }
 
-    fn removeRealIndexLocked(self: *ClipboardManager, real_index: usize) void {
+    pub fn removeEntryById(self: *ClipboardManager, entry_id: u64) !void {
+        self.state_mutex.lock();
+        defer self.state_mutex.unlock();
+
+        const real_index = self.findRealIndexByIdLocked(entry_id) orelse {
+            return error.UnknownEntry;
+        };
         const entry_to_remove = self.entries.orderedRemove(real_index);
         if (self.current_entry_id == entry_to_remove.id) self.current_entry_id = null;
         self.retireEntryLocked(entry_to_remove);
@@ -619,47 +611,17 @@ pub const ClipboardManager = struct {
         self.forceSavePersistenceLocked();
     }
 
-    pub fn removeEntry(self: *ClipboardManager, index: usize) !void {
-        {
-            self.state_mutex.lock();
-            defer self.state_mutex.unlock();
-
-            if (index == 0 or index > self.entries.items.len) return error.InvalidIndex;
-
-            const real_index = self.getRealIndexForDisplayPositionLocked(index - 1) orelse {
-                return error.InvalidIndex;
-            };
-            self.removeRealIndexLocked(real_index);
-        }
-        ui.printEntries(self);
-    }
-
-    pub fn removeEntryById(self: *ClipboardManager, entry_id: u64) !void {
+    pub fn togglePinnedById(self: *ClipboardManager, entry_id: u64) !bool {
         self.state_mutex.lock();
         defer self.state_mutex.unlock();
 
         const real_index = self.findRealIndexByIdLocked(entry_id) orelse {
-            return error.InvalidIndex;
+            return error.UnknownEntry;
         };
-        self.removeRealIndexLocked(real_index);
-    }
-
-    fn togglePinnedRealIndexLocked(self: *ClipboardManager, real_index: usize) bool {
-        self.entries.items[real_index].pinned = !self.entries.items[real_index].pinned;
-        const pinned = self.entries.items[real_index].pinned;
-        // Unpinning returns an item to the rolling history budget. Evict the
-        // oldest unpinned item, but never the actual current clipboard entry.
-        while (countUnpinned(self.entries.items) > self.max_entries) {
-            var eviction_index: ?usize = null;
-            for (self.entries.items, 0..) |entry, index| {
-                if (!entry.pinned and self.current_entry_id != entry.id) {
-                    eviction_index = index;
-                    break;
-                }
-            }
-            const index = eviction_index orelse break;
-            self.retireEntryLocked(self.entries.orderedRemove(index));
-        }
+        const pinned = !self.entries.items[real_index].pinned;
+        self.entries.items[real_index].pinned = pinned;
+        // Unpinning returns an item to the rolling history budget.
+        _ = self.evictLocked();
 
         self.dirty_flag.store(true, .release);
         self.forceSavePersistenceLocked();
@@ -667,65 +629,24 @@ pub const ClipboardManager = struct {
         return pinned;
     }
 
-    pub fn togglePinned(self: *ClipboardManager, index: usize) !bool {
+    /// Keeps the current clipboard entry and any pinned entries.
+    pub fn clearHistory(self: *ClipboardManager) void {
         self.state_mutex.lock();
         defer self.state_mutex.unlock();
 
-        if (index == 0 or index > self.entries.items.len) {
-            return error.InvalidIndex;
-        }
-
-        const real_index = self.getRealIndexForDisplayPositionLocked(index - 1) orelse {
-            return error.InvalidIndex;
-        };
-        return self.togglePinnedRealIndexLocked(real_index);
-    }
-
-    pub fn togglePinnedById(self: *ClipboardManager, entry_id: u64) !bool {
-        self.state_mutex.lock();
-        defer self.state_mutex.unlock();
-
-        const real_index = self.findRealIndexByIdLocked(entry_id) orelse {
-            return error.InvalidIndex;
-        };
-        return self.togglePinnedRealIndexLocked(real_index);
-    }
-
-    pub fn clearHistory(self: *ClipboardManager) !void {
-        var removed_any = false;
-        {
-            self.state_mutex.lock();
-            defer self.state_mutex.unlock();
-
-            // Keep the current clipboard entry and any pinned entries.
-            if (self.entries.items.len == 0) return;
-
-            var write_index: usize = 0;
-
-            for (self.entries.items, 0..) |entry, read_index| {
-                const should_keep = self.current_entry_id == entry.id or entry.pinned;
-                if (should_keep) {
-                    if (write_index != read_index) {
-                        self.entries.items[write_index] = entry;
-                    }
-                    write_index += 1;
-                    continue;
-                }
-
-                removed_any = true;
+        var kept: usize = 0;
+        for (self.entries.items) |entry| {
+            if (entry.pinned or self.current_entry_id == entry.id) {
+                self.entries.items[kept] = entry;
+                kept += 1;
+            } else {
                 self.retireEntryLocked(entry);
             }
-
-            if (!removed_any) return;
-
-            self.entries.items.len = write_index;
-
-            // Force-save immediately for user-initiated clears
-            self.dirty_flag.store(true, .release);
-            self.forceSavePersistenceLocked();
         }
-
-        ui.printEntries(self);
+        if (kept == self.entries.items.len) return;
+        self.entries.items.len = kept;
+        self.dirty_flag.store(true, .release);
+        self.forceSavePersistenceLocked();
     }
 
     pub fn clean(self: *ClipboardManager) !void {
@@ -747,8 +668,6 @@ pub const ClipboardManager = struct {
         return self.persistence.getFilePath();
     }
 };
-
-fn noopEntriesChanged(_: *ClipboardManager) void {}
 
 fn addTextEntry(allocator: std.mem.Allocator, clipboard_manager: *ClipboardManager, value: []const u8) !void {
     const content = try allocator.dupe(u8, value);
@@ -786,13 +705,12 @@ test "removeEntryById removes the same entry after list reorders" {
     std.fs.deleteFileAbsolute(persistence_path) catch {};
     defer std.fs.deleteFileAbsolute(persistence_path) catch {};
 
-    var cfg = config.Config.default();
+    var cfg = config.Config{};
     cfg.batch_save_interval = 3600;
     cfg.max_entries = 20;
 
     var clipboard_manager = try ClipboardManager.initWithPersistencePath(allocator, cfg, persistence_path);
     defer clipboard_manager.deinit();
-    clipboard_manager.entries_changed_callback = noopEntriesChanged;
 
     try addTextEntry(allocator, &clipboard_manager, "a");
     try addTextEntry(allocator, &clipboard_manager, "b");
@@ -837,13 +755,12 @@ test "stable IDs survive pinning and new entries" {
     std.fs.deleteFileAbsolute(persistence_path) catch {};
     defer std.fs.deleteFileAbsolute(persistence_path) catch {};
 
-    var cfg = config.Config.default();
+    var cfg = config.Config{};
     cfg.batch_save_interval = 3600;
     cfg.max_entries = 20;
 
     var clipboard_manager = try ClipboardManager.initWithPersistencePath(allocator, cfg, persistence_path);
     defer clipboard_manager.deinit();
-    clipboard_manager.entries_changed_callback = noopEntriesChanged;
 
     try addTextEntry(allocator, &clipboard_manager, "a");
     try addTextEntry(allocator, &clipboard_manager, "b");
@@ -899,13 +816,12 @@ test "entry IDs are not reused after remove and re-add" {
     std.fs.deleteFileAbsolute(persistence_path) catch {};
     defer std.fs.deleteFileAbsolute(persistence_path) catch {};
 
-    var cfg = config.Config.default();
+    var cfg = config.Config{};
     cfg.batch_save_interval = 3600;
     cfg.max_entries = 20;
 
     var clipboard_manager = try ClipboardManager.initWithPersistencePath(allocator, cfg, persistence_path);
     defer clipboard_manager.deinit();
-    clipboard_manager.entries_changed_callback = noopEntriesChanged;
 
     try addTextEntry(allocator, &clipboard_manager, "same-content");
 
@@ -930,13 +846,12 @@ test "concurrent addEntry and snapshotDisplayEntries stay consistent" {
     std.fs.deleteFileAbsolute(persistence_path) catch {};
     defer std.fs.deleteFileAbsolute(persistence_path) catch {};
 
-    var cfg = config.Config.default();
+    var cfg = config.Config{};
     cfg.batch_save_interval = 3600;
     cfg.max_entries = 50;
 
     var clipboard_manager = try ClipboardManager.initWithPersistencePath(allocator, cfg, persistence_path);
     defer clipboard_manager.deinit();
-    clipboard_manager.entries_changed_callback = noopEntriesChanged;
 
     var writer_ctx = WriterContext{
         .allocator = allocator,
@@ -972,11 +887,10 @@ const TestHistory = struct {
         defer allocator.free(dir);
         const path = try std.fs.path.join(allocator, &.{ dir, "history.json" });
         errdefer allocator.free(path);
-        var cfg = config.Config.default();
+        var cfg = config.Config{};
         cfg.max_entries = max_entries;
         cfg.batch_save_interval = 3600;
-        var history = try ClipboardManager.initWithPersistencePath(allocator, cfg, path);
-        history.entries_changed_callback = noopEntriesChanged;
+        const history = try ClipboardManager.initWithPersistencePath(allocator, cfg, path);
         return .{ .tmp = tmp, .path = path, .manager = history };
     }
 
@@ -994,7 +908,7 @@ const TestHistory = struct {
 const FakeClipboard = struct {
     revision_value: i64 = 1,
     content: ?[]const u8 = "startup",
-    fail_read: bool = false,
+    read_error: ?anyerror = null,
     fail_write: bool = false,
     change_during_read: bool = false,
     reads: usize = 0,
@@ -1014,15 +928,16 @@ const FakeClipboard = struct {
     fn read(context: ?*anyopaque, allocator: std.mem.Allocator, _: config.Config) !clipboard.ClipboardContent {
         const self = from(context);
         self.reads += 1;
-        if (self.fail_read) return error.CommandFailed;
+        if (self.read_error) |err| return err;
         const content = self.content orelse return error.NoClipboardContent;
         if (self.change_during_read) self.revision_value += 1;
         return .{ .content = try allocator.dupe(u8, content), .type = .text };
     }
 
-    fn write(context: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: clipboard.ClipboardType) !void {
-        if (from(context).fail_write) return error.CommandFailed;
+    fn write(context: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: clipboard.ClipboardType) !i64 {
+        if (from(context).fail_write) return error.ClipboardWriteFailed;
         from(context).revision_value += 1;
+        return from(context).revision_value;
     }
 };
 
@@ -1060,12 +975,12 @@ test "startup capture reads the existing clipboard and idle capture is skipped" 
 test "failed capture retries the same revision and empty clipboard clears current" {
     var history = try TestHistory.init(10);
     defer history.deinit();
-    var fake = FakeClipboard{ .fail_read = true };
+    var fake = FakeClipboard{ .read_error = error.ClipboardReadFailed };
     history.manager.clipboard_access = fake.access();
     var state = CaptureState{};
-    try std.testing.expectError(error.CommandFailed, history.manager.captureOnce(&state));
+    try std.testing.expectError(error.ClipboardReadFailed, history.manager.captureOnce(&state));
     try std.testing.expectEqual(@as(?i64, null), state.acknowledged_revision);
-    fake.fail_read = false;
+    fake.read_error = null;
     try history.manager.captureOnce(&state);
     try std.testing.expectEqual(@as(usize, 2), fake.reads);
     try std.testing.expect(history.manager.current_entry_id != null);
@@ -1121,7 +1036,7 @@ test "failed restore leaves current entry and order unchanged" {
     const b_id = history.manager.current_entry_id.?;
     var fake = FakeClipboard{ .fail_write = true };
     history.manager.clipboard_access = fake.access();
-    try std.testing.expectError(error.CommandFailed, history.manager.selectEntryById(a_id));
+    try std.testing.expectError(error.ClipboardWriteFailed, history.manager.selectEntryById(a_id));
     try std.testing.expectEqual(b_id, history.manager.current_entry_id.?);
     try std.testing.expectEqualStrings("b", history.manager.entries.items[1].content);
     fake.fail_write = false;
@@ -1184,6 +1099,25 @@ test "removed images stay available until the history deletion is durable" {
     try std.testing.expectEqual(@as(usize, 0), reloaded.entries.items.len);
 }
 
+test "an image copied as a file along with others outlives its own entry" {
+    var history = try TestHistory.init(10);
+    defer history.deinit();
+    var dir = try history.manager.image_store.open();
+    defer dir.close();
+    const filename = "clipz_123_ab.png";
+    try dir.writeFile(.{ .sub_path = filename, .data = "image" });
+    const path = try std.fs.path.join(std.testing.allocator, &.{ history.manager.image_store.root, filename });
+    defer std.testing.allocator.free(path);
+    try history.manager.addEntry(.{ .content = try std.testing.allocator.dupe(u8, path), .type = .image });
+    const image_id = history.manager.current_entry_id.?;
+    try history.manager.addEntry(.{
+        .content = try std.fmt.allocPrint(std.testing.allocator, "/other\x00{s}", .{path}),
+        .type = .file,
+    });
+    try history.manager.removeEntryById(image_id);
+    try dir.access(filename, .{});
+}
+
 test "image dedup preserves distinct suffixes and promotes true duplicates" {
     var history = try TestHistory.init(10);
     defer history.deinit();
@@ -1210,4 +1144,71 @@ test "image dedup preserves distinct suffixes and promotes true duplicates" {
     var reloaded = try ClipboardManager.initWithPersistencePath(std.testing.allocator, history.manager.config, history.path);
     defer reloaded.deinit();
     try std.testing.expectEqual(@as(usize, 2), reloaded.entries.items.len);
+}
+
+test "hopeless captures stop retrying and recover on the next copy" {
+    var history = try TestHistory.init(10);
+    defer history.deinit();
+    var fake = FakeClipboard{ .read_error = error.ContentTooLarge };
+    history.manager.clipboard_access = fake.access();
+    for (0..5) |_| history.manager.captureNow();
+    try std.testing.expectEqual(@as(usize, 1), fake.reads);
+
+    fake.read_error = error.ClipboardReadFailed;
+    fake.revision_value += 1;
+    for (0..max_capture_attempts * 2) |_| history.manager.captureNow();
+    try std.testing.expectEqual(@as(usize, 1 + max_capture_attempts), fake.reads);
+
+    // The next copy gets its own attempts.
+    fake.revision_value += 1;
+    history.manager.captureNow();
+    fake.read_error = null;
+    history.manager.captureNow();
+    try std.testing.expectEqual(@as(u32, 0), history.manager.capture_state.failures);
+    try std.testing.expectEqual(@as(usize, 1), history.manager.entries.items.len);
+}
+
+test "restoring an entry is not captured again" {
+    var history = try TestHistory.init(10);
+    defer history.deinit();
+    try history.add("a");
+    const id = history.manager.current_entry_id.?;
+    var fake = FakeClipboard{};
+    history.manager.clipboard_access = fake.access();
+    try history.manager.selectEntryById(id);
+    history.manager.captureNow();
+    try std.testing.expectEqual(@as(usize, 0), fake.reads);
+    try std.testing.expectEqual(@as(?u64, id), history.manager.current_entry_id);
+}
+
+test "copies made while paused are never captured" {
+    var history = try TestHistory.init(10);
+    defer history.deinit();
+    var fake = FakeClipboard{ .content = "before" };
+    history.manager.clipboard_access = fake.access();
+    history.manager.setPaused(true);
+    fake.content = "secret";
+    fake.revision_value += 1;
+    history.manager.captureNow();
+    history.manager.setPaused(false);
+    history.manager.captureNow();
+    try std.testing.expectEqual(@as(usize, 1), history.manager.entries.items.len);
+    try std.testing.expectEqualStrings("before", history.manager.entries.items[0].content);
+    try std.testing.expectEqual(@as(?u64, null), history.manager.current_entry_id);
+}
+
+test "limits and expiry spare pins and the current entry" {
+    var history = try TestHistory.init(10);
+    defer history.deinit();
+    for ([_][]const u8{ "pin", "b", "c", "d" }) |content| try history.add(content);
+    _ = try history.manager.togglePinnedById(history.manager.entries.items[0].id);
+    history.manager.setMaxEntries(2);
+    try std.testing.expectEqual(@as(usize, 3), history.manager.entries.items.len);
+    try std.testing.expectEqualStrings("c", history.manager.entries.items[1].content);
+
+    for (history.manager.entries.items) |*entry| entry.timestamp = 1;
+    history.manager.setExpiry(60);
+    try std.testing.expectEqual(@as(usize, 2), history.manager.entries.items.len);
+    try std.testing.expectEqualStrings("pin", history.manager.entries.items[0].content);
+    try std.testing.expectEqualStrings("d", history.manager.entries.items[1].content);
 }
