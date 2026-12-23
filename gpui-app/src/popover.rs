@@ -6,10 +6,11 @@ use crate::{
 };
 use futures::{channel::mpsc::UnboundedSender, FutureExt};
 use gpui::{
-    actions, canvas, div, img, prelude::*, px, rgb, rgba, svg, uniform_list, AnyElement, AnyView, App,
-    Bounds, ClickEvent, Context, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
-    FontWeight, Hsla, KeyBinding, ObjectFit, Pixels, Point, Render, ScrollHandle, ScrollStrategy,
-    SharedString, Subscription, UTF16Selection, UniformListScrollHandle, Window,
+    actions, canvas, div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, svg,
+    uniform_list, AnyElement, AnyView, App, Bounds, ClickEvent, Context, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, Focusable, FontWeight, Hsla, KeyBinding, ObjectFit, Pixels, Point,
+    Render, ScrollHandle, ScrollStrategy, SharedString, Subscription, UTF16Selection,
+    UniformListScrollHandle, Window,
 };
 use std::{ops::Range, path::PathBuf, rc::Rc};
 
@@ -59,8 +60,8 @@ pub const TEXT_SOFT: u32 = 0xaaa08d;
 pub const AMBER: u32 = 0xf0a830;
 pub const RED: u32 = 0xff7a66;
 const TRAY: u32 = 0x17130ce6;
-/// TRAY under WELL, opaque, for buttons that cover the end of a label.
-const TRAY_HOVERED: u32 = 0x2c2822;
+/// Opaque, so the buttons of a hovered row can cover the end of its label unnoticed.
+const HOVERED: u32 = 0x3b362d;
 pub const WELL: u32 = 0xffffff12;
 pub const HAIRLINE: u32 = 0xffffff1a;
 
@@ -445,7 +446,12 @@ impl Popover {
                 el.absolute()
                     .right_0()
                     .h_full()
-                    .bg(rgb(TRAY_HOVERED))
+                    .pl(px(28.0))
+                    .bg(linear_gradient(
+                        90.0,
+                        linear_color_stop(rgb(HOVERED), 0.0).opacity(0.0),
+                        linear_color_stop(rgb(HOVERED), 0.3),
+                    ))
                     .invisible()
                     .group_hover("row", |el| el.visible())
             })
@@ -468,7 +474,7 @@ impl Popover {
                     .rounded(px(8.0))
                     .text_color(rgb(primary))
                     .when(selected, |el| el.bg(rgb(PAPER)))
-                    .when(!selected, |el| el.group_hover("row", |el| el.bg(rgba(WELL))))
+                    .when(!selected, |el| el.group_hover("row", |el| el.bg(rgb(HOVERED))))
                     .child(render_well(entry, thumbnail.flatten().flatten(), selected))
                     .child(
                         div()
