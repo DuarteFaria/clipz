@@ -8,6 +8,9 @@ on:
 jobs:
   build:
     runs-on: macos-26
+    env:
+      # Zig 0.15.2 cannot link against the SDK in the runner's default Xcode.
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app
     permissions:
       contents: write
 
