@@ -1,142 +1,131 @@
+<div align="center">
+
+<img src="gpui-app/AppIcon.iconset/icon_128x128@2x.png" width="128" alt="">
+
 # Clipz
 
-A native macOS clipboard manager. Keeps a persistent history of text, images, and files with a snappy GUI and minimal resource usage.
+**Everything you copied, one shortcut away.**
+
+A fast, native clipboard manager for macOS.
+
+[Download](https://github.com/DuarteFaria/clipz/releases/latest) ·
+[Install with Homebrew](#install) ·
+[Shortcuts](#shortcuts) ·
+[Privacy](#privacy)
+
+<a href="https://github.com/DuarteFaria/clipz/releases/download/v1.1.0/clipz-showcase.mp4">
+  <img src="docs/media/showcase.webp" width="800" alt="Clipz in use: opening the history with ⇧⌘V, searching, previewing images, pinning and settings">
+</a>
+
+<sub>Click for the full video with sound.</sub>
+
+</div>
+
+Press **⇧⌘V** anywhere and your clipboard history drops from the menu bar. The clip
+before the current one is already selected, so getting it back is **⇧⌘V**, **Return**.
 
 ## Install
 
-### Homebrew (recommended)
-
 ```bash
-brew tap DuarteFaria/clipz
-brew install --cask clipz
+brew install --cask duartefaria/clipz/clipz
 ```
 
-### Download DMG
+Or download `Clipz.dmg` from the
+[latest release](https://github.com/DuarteFaria/clipz/releases/latest) and drag Clipz
+to Applications. It needs an Apple silicon Mac with macOS 13 or later.
 
-Grab `Clipz.dmg` from the [latest release](https://github.com/DuarteFaria/clipz/releases/latest), open it, and drag Clipz to Applications.
+> [!NOTE]
+> Clipz is not notarized. If macOS blocks it, open **System Settings > Privacy &
+> Security** and click **Open Anyway**, or run `xattr -cr /Applications/Clipz.app`.
 
-Clipz needs macOS 13 or later on Apple Silicon.
+## What it does
 
-> Clipz is not notarized. If macOS blocks the app on first launch, run `xattr -cr /Applications/Clipz.app` or go to **System Settings > Privacy & Security** and click **Open Anyway**.
+<img src="docs/media/screens.webp" alt="The history with a pinned entry, an image preview, and the settings page">
 
-## Usage
+- **Keeps everything you copy:** text, links, colors, images and files, including
+  several files at once.
+- **Finds it as you type.** Accents are optional: "sao paulo" finds "São Paulo".
+- **Previews** long text and images before you paste them.
+- **Pins** the things you reuse. Pins never leave the history.
+- **Remembers as much as you want:** 50 to 1000 entries, for a day, a week, a month
+  or for good.
+- **Pastes for you**, if you turn on Paste on select.
+- **Stays out of the way:** about 38 MB of memory and next to no CPU while idle.
 
-Clipz lives in the menu bar. Click the clipboard icon or press **⇧⌘V** to open the
-history. The clip before the current one is already selected, so **Return** brings
-it back. Change the shortcut in Settings by clicking it and pressing the new keys.
+## Shortcuts
 
-| Key               | Action                                            |
-| ----------------- | ------------------------------------------------- |
-| Type              | Search; every word must match, accents optional   |
-| ↑ / ↓             | Move (⌘↑ / ⌘↓ for first and last)                 |
-| Return            | Copy the entry, or paste it if that is enabled    |
-| ⌘1 – ⌘9           | Copy one of the first nine entries                |
-| ⌘Y                | Preview the full text or image                    |
-| ⌘P                | Pin or unpin                                      |
-| ⌘⌫                | Delete                                            |
-| ⌘O                | Open a link, or show a file in Finder             |
-| ⌘,                | Settings                                          |
-| Esc               | Go back, clear the search, then close             |
-| ⌘Q                | Quit                                              |
+| Key          | Action                                           |
+| ------------ | ------------------------------------------------ |
+| **⇧⌘V**      | Open or close Clipz; change it in Settings       |
+| Type         | Search; every word must match                    |
+| **↑** **↓**  | Move, with **⌘** to jump to the first or last    |
+| **Return**   | Copy, or paste if Paste on select is on          |
+| **⌘1**–**⌘9** | Copy one of the first nine entries              |
+| **⌘Y**       | Preview                                          |
+| **⌘P**       | Pin or unpin                                     |
+| **⌘O**       | Open a link, or show a file or image in Finder   |
+| **⌘⌫**       | Delete                                           |
+| **⌘,**       | Settings                                         |
+| **Esc**      | Go back, clear the search, then close            |
+| **⌘Q**       | Quit                                             |
 
-## Features
+## Privacy
 
-- **Text, links, colors, images and files**, including several files at once
-- **Pins** that never leave the history
-- **History of 50 to 1000 entries**, optionally forgotten after a day, week or month
-- **Paste on select** types ⌘V into the previous app. It is off by default and needs
-  Accessibility access. Clipz is ad-hoc signed, so macOS asks again after an update.
-- **Private by default**: content that password managers mark as concealed or
-  transient is never recorded. Capture can be paused, or disabled for chosen apps.
-- **Light**: the clipboard is only read when its change count moves, and only
-  thumbnails of images stay in memory
+Your clipboard stays on your Mac. Clipz has no account, no analytics and makes no
+network requests.
 
-### History, images and recovery
+- Anything a password manager marks as private is skipped.
+- You can pause capturing, or list apps that Clipz should never capture from. A copy
+  made in the instant you switch to one of those apps can still be captured.
+- History is readable only by your user account, but it is **not encrypted**:
 
-- History is saved to `~/.clipz_history.json`; images live in
-  `~/Library/Application Support/Clipz/images`. Both are readable only by you.
-  They are **not encrypted**.
-- TIFF clipboard images are stored as PNG. Text over 1 MB and images over 256 MB
-  are not kept; Clipz says so the next time you open it.
-- Formatting (bold, fonts, colors of text) is not kept; entries are plain text.
-- Files stay where they are. Clipz stores references, not copies.
-- Saves are atomic and batched every 30 seconds, and flushed when Clipz quits.
-  Failed saves are retried.
-- Damaged history is preserved as `~/.clipz_history.json.corrupt-<suffix>`. History
-  from a newer version is left untouched.
-- Only one copy of Clipz can use a history at a time.
-- The menu bar icon dims while capture is paused and turns into a warning triangle
-  when something needs attention.
+| What             | Where                                          |
+| ---------------- | ---------------------------------------------- |
+| History          | `~/.clipz_history.json`                        |
+| Images, settings | `~/Library/Application Support/Clipz`          |
 
-## Build from Source
+To remove Clipz and its data, run `brew uninstall --zap --cask clipz`, or delete the app
+and both of these.
 
-Requires macOS, [Zig 0.15.2](https://ziglang.org), [Rust](https://rustup.rs),
-and the Xcode Command Line Tools. The backend links AppKit; SDL is not required.
+## Questions
 
-```bash
-zig build                     # build backend
-cargo run -p clipz-gpui       # run frontend (starts backend automatically)
-```
+<details><summary><b>Paste on select stopped working after an update</b></summary>
 
-The frontend expects the backend binary at `zig-out/bin/clipz`.
+Clipz is not signed with an Apple developer certificate, so macOS sees each version as
+a new app. In **System Settings > Privacy & Security > Accessibility**, remove Clipz
+and add it again.
 
-### Tests
+</details>
 
-```bash
-zig build test --summary all
-zig build
-python3 scripts/test-json-api.py
-cargo test --locked -p clipz-gpui
-```
+<details><summary><b>The menu bar icon changed</b></summary>
 
-Nothing in the tests touches your clipboard or history: Zig tests use unique
-pasteboards and temporary folders, and the JSON API tests run the real backend with
-its own `HOME` and `CLIPZ_PASTEBOARD`. The same variables run the whole app in
-isolation:
+A dimmed icon means capturing is paused, by you or because the app you are in is on
+the ignored list. A warning triangle means something needs attention; open Clipz to
+see what.
 
-```bash
-HOME=$(mktemp -d) CLIPZ_PASTEBOARD=clipz-dev cargo run -p clipz-gpui
-```
+</details>
 
-### CLI mode
+<details><summary><b>Something I copied is missing</b></summary>
 
-```bash
-zig build run                          # check every 150ms (default)
-zig build run -- --low-power           # slower polling, better for battery
-zig build run -- --responsive          # faster polling
-zig build run -- --json-api            # JSON API over stdin/stdout
-```
+Text over 1 MB, images over 256 MB and content marked as private are not kept.
+Formatting is not kept either: entries are plain text. Files are stored as references,
+so an entry stops working if its file is moved or deleted.
 
-### Packaging
+</details>
 
-```bash
-./scripts/build-app.sh
-open Clipz.dmg
-```
+<details><summary><b>My history was damaged</b></summary>
 
-## Releasing
+Clipz starts a new history and keeps the old one next to it as
+`~/.clipz_history.json.corrupt-…`.
 
-1. Set `version` in `gpui-app/Cargo.toml`; the app bundle and Settings show it
-2. Tag and push:
-   ```bash
-   git tag -a v1.x.x -m "Description"
-   git push --tags
-   ```
-3. GitHub Actions checks that the tag matches, tests, builds `Clipz.dmg` and
-   publishes it as a release
-4. Update `version` in [`homebrew-clipz/Casks/clipz.rb`](https://github.com/DuarteFaria/homebrew-clipz).
-   Until then, Homebrew users stay on the previous version
+</details>
 
-## Project Structure
+## Contributing
 
-```
-clipz/
-├── src/            # Zig backend (clipboard monitoring, persistence, JSON API)
-├── gpui-app/       # Rust frontend (gpui, menu bar, popover)
-├── scripts/        # Build/packaging scripts
-└── build.zig
-```
+Clipz is a [Zig](https://ziglang.org) backend that watches the clipboard and a Rust
+frontend built with [gpui](https://www.gpui.rs), the UI framework behind Zed.
+[CONTRIBUTING.md](CONTRIBUTING.md) covers building, testing and releasing.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[MIT](LICENSE)
