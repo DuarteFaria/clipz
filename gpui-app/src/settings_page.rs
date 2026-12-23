@@ -162,7 +162,21 @@ impl Popover {
                     .border_color(rgba(HAIRLINE))
                     .text_color(rgb(TEXT_SOFT))
                     .child(concat!("Clipz ", env!("CARGO_PKG_VERSION")))
-                    .child(text_button("quit", "Quit  ⌘Q").on_click(|_, _, cx| cx.quit())),
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.0))
+                            .child(text_button("whats-new", "What's new").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    cx.open_url(concat!(
+                                        "https://github.com/DuarteFaria/clipz/releases/tag/v",
+                                        env!("CARGO_PKG_VERSION")
+                                    ));
+                                    this.clipz.update(cx, |clipz, cx| clipz.close(cx));
+                                },
+                            )))
+                            .child(text_button("quit", "Quit  ⌘Q").on_click(|_, _, cx| cx.quit())),
+                    ),
             )
     }
 }

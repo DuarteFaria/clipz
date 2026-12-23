@@ -11,6 +11,7 @@ A fast, native clipboard manager for macOS.
 [Download](https://github.com/DuarteFaria/clipz/releases/latest) ·
 [Install with Homebrew](#install) ·
 [Shortcuts](#shortcuts) ·
+[What's new](CHANGELOG.md) ·
 [Privacy](#privacy)
 
 <a href="https://github.com/DuarteFaria/clipz/releases/download/v1.1.0/clipz-showcase.mp4">

@@ -20,6 +20,9 @@ jobs:
       - name: Check that the tag matches the app version
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" gpui-app/Cargo.toml
 
+      - name: Take the release notes from the changelog
+        run: ./scripts/release-notes.sh "${GITHUB_REF_NAME#v}" > "$RUNNER_TEMP/notes.md"
+
       - name: Install Zig
         uses: mlugg/setup-zig@v2
         with:
@@ -57,4 +60,4 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: Clipz.dmg
-          generate_release_notes: true
+          body_path: ${{ runner.temp }}/notes.md
