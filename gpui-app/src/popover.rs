@@ -55,6 +55,8 @@ pub const TEXT_SOFT: u32 = 0xaaa08d;
 pub const AMBER: u32 = 0xf0a830;
 pub const RED: u32 = 0xff7a66;
 const TRAY: u32 = 0x17130ce6;
+/// TRAY under WELL, opaque, for buttons that cover the end of a label.
+const TRAY_HOVERED: u32 = 0x2c2822;
 pub const WELL: u32 = 0xffffff12;
 pub const HAIRLINE: u32 = 0xffffff1a;
 
@@ -416,11 +418,21 @@ impl Popover {
             age(entry.timestamp, now_ms())
         };
 
+        // Shown by visibility, not display: gpui panics when hovering changes the
+        // layout between its layout and paint passes.
         let actions = div()
             .flex()
             .flex_shrink_0()
+            .items_center()
             .gap(px(2.0))
-            .when(!selected, |el| el.hidden().group_hover("row", |el| el.flex()))
+            .when(!selected, |el| {
+                el.absolute()
+                    .right_0()
+                    .h_full()
+                    .bg(rgb(TRAY_HOVERED))
+                    .invisible()
+                    .group_hover("row", |el| el.visible())
+            })
             .child(self.row_button("pin", "Pin  ⌘P", position, secondary, cx, Self::toggle_pin))
             .child(self.row_button("trash", "Delete  ⌘⌫", position, secondary, cx, Self::delete));
 
@@ -444,31 +456,39 @@ impl Popover {
                     .child(render_well(entry, thumbnail.flatten().flatten(), selected))
                     .child(
                         div()
+                            .relative()
                             .flex()
-                            .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_ellipsis()
-                                    .line_clamp(1)
-                                    .child(entry.label.clone()),
-                            )
+                            .h_full()
+                            .items_center()
                             .child(
                                 div()
                                     .flex()
-                                    .gap(px(6.0))
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(secondary))
-                                    .child(div().flex_shrink_0().child(when))
-                                    .children(
-                                        detail
-                                            .map(|detail| div().text_ellipsis().line_clamp(1).child(detail)),
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_ellipsis()
+                                            .line_clamp(1)
+                                            .child(entry.label.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(6.0))
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(secondary))
+                                            .child(div().flex_shrink_0().child(when))
+                                            .children(detail.map(|detail| {
+                                                div().text_ellipsis().line_clamp(1).child(detail)
+                                            })),
                                     ),
-                            ),
+                            )
+                            .child(actions),
                     )
-                    .child(actions)
                     .when(entry.pinned, |el| {
                         el.child(icon("pin", if selected { INK } else { AMBER }))
                     })
