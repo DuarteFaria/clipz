@@ -13,7 +13,7 @@ use std::{ffi::c_void, future::Future, path::PathBuf, sync::Arc};
 /// keep them for as long as the app runs, about 100 MB for one 5K image.
 pub struct Thumbnail;
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy)]
 pub enum ThumbnailSize {
     /// Cropped to a square, in device pixels.
     Square(u32),
@@ -28,13 +28,14 @@ pub struct LoadedThumbnail {
 }
 
 impl Asset for Thumbnail {
-    type Source = (PathBuf, ThumbnailSize);
+    type Source = PathBuf;
     type Output = Option<LoadedThumbnail>;
 
     #[allow(clippy::manual_async_fn)] // An async fn would hold on to App, which is not Send.
-    fn load((path, size): Self::Source, _: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
+    fn load(path: Self::Source, _: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
         async move {
-            let (pixels, original_size) = autoreleasepool(|| unsafe { decode(path.to_str()?, size) })?;
+            let (pixels, original_size) =
+                autoreleasepool(|| unsafe { decode(path.to_str()?, ThumbnailSize::Square(64)) })?;
             Some(LoadedThumbnail {
                 image: Arc::new(RenderImage::new(vec![Frame::new(pixels)])),
                 original_size,
@@ -43,8 +44,39 @@ impl Asset for Thumbnail {
     }
 }
 
+/// The icon of an installed app, by bundle ID.
+pub struct AppIcon;
+
+impl Asset for AppIcon {
+    type Source = String;
+    type Output = Option<Arc<RenderImage>>;
+
+    #[allow(clippy::manual_async_fn)]
+    fn load(bundle_id: String, _: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
+        async move {
+            let pixels = autoreleasepool(|| unsafe { app_icon(&bundle_id) })?;
+            Some(Arc::new(RenderImage::new(vec![Frame::new(pixels)])))
+        }
+    }
+}
+
+unsafe fn app_icon(bundle_id: &str) -> Option<RgbaImage> {
+    const EDGE: u32 = 24;
+    let bundle_id: id = msg_send![NSString::alloc(nil).init_str(bundle_id), autorelease];
+    let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
+    let url: id = msg_send![workspace, URLForApplicationWithBundleIdentifier: bundle_id];
+    if url == nil {
+        return None;
+    }
+    let path: id = msg_send![url, path];
+    let icon: id = msg_send![workspace, iconForFile: path];
+    let mut bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(EDGE.into(), EDGE.into()));
+    let image: id = msg_send![icon, CGImageForProposedRect: &mut bounds context: nil hints: nil];
+    Some(draw(image, ThumbnailSize::Square(EDGE)))
+}
+
 /// The scaled pixels in the BGRA order gpui renders, and the original size.
-unsafe fn decode(path: &str, size: ThumbnailSize) -> Option<(RgbaImage, (u32, u32))> {
+pub unsafe fn decode(path: &str, size: ThumbnailSize) -> Option<(RgbaImage, (u32, u32))> {
     let path: id = msg_send![NSString::alloc(nil).init_str(path), autorelease];
     let url: id = msg_send![class!(NSURL), fileURLWithPath: path];
     let source = autoreleased(CGImageSourceCreateWithURL(url, nil))?;
@@ -74,7 +106,11 @@ unsafe fn decode(path: &str, size: ThumbnailSize) -> Option<(RgbaImage, (u32, u3
     let _: () = msg_send![options, setObject: yes forKey: kCGImageSourceCreateThumbnailWithTransform];
     let _: () = msg_send![options, setObject: longest_edge forKey: kCGImageSourceThumbnailMaxPixelSize];
     let scaled = autoreleased(CGImageSourceCreateThumbnailAtIndex(source, 0, options))?;
+    Some((draw(scaled, size), original))
+}
 
+/// The pixels of a CGImage that is already about the right size.
+pub unsafe fn draw(scaled: id, size: ThumbnailSize) -> RgbaImage {
     let (scaled_width, scaled_height) = (CGImageGetWidth(scaled) as f64, CGImageGetHeight(scaled) as f64);
     let (width, height, zoom) = match size {
         ThumbnailSize::Square(edge) => (edge, edge, edge as f64 / scaled_width.min(scaled_height)),
@@ -110,7 +146,7 @@ unsafe fn decode(path: &str, size: ThumbnailSize) -> Option<(RgbaImage, (u32, u3
             }
         }
     }
-    Some((pixels, original))
+    pixels
 }
 
 unsafe fn autoreleased(object: id) -> Option<id> {

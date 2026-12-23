@@ -3,8 +3,9 @@ use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// An app that things are copied from.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub struct IgnoredApp {
+pub struct SourceApp {
     pub bundle_id: String,
     pub name: String,
 }
@@ -16,7 +17,7 @@ pub struct Settings {
     pub max_entries: usize,
     pub expire_days: u16,
     pub auto_paste: bool,
-    pub ignored_apps: Vec<IgnoredApp>,
+    pub ignored_apps: Vec<SourceApp>,
 }
 
 impl Default for Settings {

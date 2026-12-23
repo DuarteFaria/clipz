@@ -1,7 +1,7 @@
 //! The parts of AppKit and friends that gpui does not cover.
 #![allow(unexpected_cfgs)] // Raised inside objc's macros.
 
-use crate::{app::Event, settings::IgnoredApp};
+use crate::{app::Event, settings::SourceApp};
 use cocoa::{
     appkit::{NSSquareStatusItemLength, NSStatusBar, NSStatusItem},
     base::{id, nil, NO, YES},
@@ -55,11 +55,11 @@ unsafe fn rust_string(value: id) -> Option<String> {
     Some(CStr::from_ptr(utf8).to_string_lossy().into_owned())
 }
 
-unsafe fn describe_app(app: id) -> Option<IgnoredApp> {
+unsafe fn describe_app(app: id) -> Option<SourceApp> {
     if app == nil {
         return None;
     }
-    Some(IgnoredApp {
+    Some(SourceApp {
         bundle_id: rust_string(msg_send![app, bundleIdentifier])?,
         name: rust_string(msg_send![app, localizedName])?,
     })
@@ -178,7 +178,7 @@ fn popover_origin(icon: NSRect, visible: NSRect, primary: NSRect, width: f64) ->
     point(px(x as f32), px(y as f32))
 }
 
-pub fn frontmost_app() -> Option<IgnoredApp> {
+pub fn frontmost_app() -> Option<SourceApp> {
     unsafe {
         let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
         describe_app(msg_send![workspace, frontmostApplication])

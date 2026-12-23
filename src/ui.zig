@@ -36,7 +36,7 @@ pub fn run(clipboard_manager: *manager.ClipboardManager) !void {
 fn runCommand(clipboard_manager: *manager.ClipboardManager, command: Command) !void {
     switch (command) {
         .get => {},
-        .copy => |index| try clipboard_manager.selectEntryById(try entryId(clipboard_manager, index)),
+        .copy => |index| try clipboard_manager.selectEntryById(try entryId(clipboard_manager, index), .formatted),
         .pin => |index| _ = try clipboard_manager.togglePinnedById(try entryId(clipboard_manager, index)),
         .remove => |index| try clipboard_manager.removeEntryById(try entryId(clipboard_manager, index)),
         .clean => try clipboard_manager.clean(),

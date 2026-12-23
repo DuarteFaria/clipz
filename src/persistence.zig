@@ -16,6 +16,8 @@ const StoredEntry = struct {
     timestamp: i64,
     type: clipboard.ClipboardType = .text,
     pinned: bool = false,
+    rich: ?[]const u8 = null,
+    app: ?[]const u8 = null,
 };
 
 const StoredHistory = struct {
@@ -79,9 +81,11 @@ pub const Persistence = struct {
             .timestamp = entry.timestamp,
             .type = entry.entry_type,
             .pinned = entry.pinned,
+            .rich = entry.rich,
+            .app = entry.app,
         };
         const history = StoredHistory{ .next_id = next_entry_id, .entries = stored };
-        const json = try std.json.Stringify.valueAlloc(arena_allocator, history, .{ .whitespace = .indent_2 });
+        const json = try std.json.Stringify.valueAlloc(arena_allocator, history, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
 
         const temp_path = try std.fmt.allocPrint(allocator, "{s}.tmp-{x}", .{ self.getFilePath(), std.crypto.random.int(u64) });
         defer allocator.free(temp_path);
@@ -174,12 +178,18 @@ pub const Persistence = struct {
                     needs_save = true;
                 }
             }
+            const rich = if (item.rich) |path| try allocator.dupe(u8, path) else null;
+            errdefer if (rich) |path| allocator.free(path);
+            const app = if (item.app) |app| try allocator.dupe(u8, app) else null;
+            errdefer if (app) |copy| allocator.free(copy);
             const entry = manager.ClipboardEntry{
                 .id = entry_id,
                 .content = content_copy,
                 .timestamp = item.timestamp,
                 .entry_type = item.type,
                 .pinned = item.pinned,
+                .rich = rich,
+                .app = app,
             };
             try entries.append(allocator, entry);
 
@@ -238,6 +248,8 @@ test "control bytes round trip and atomic history is private" {
         .timestamp = 1234,
         .entry_type = .text,
         .pinned = true,
+        .rich = "/images/clipz_1_a.plist",
+        .app = "com.example.app Example",
     }};
     try p.saveEntries(a, &entries, 43);
     var loaded = try p.loadEntries(a);
@@ -247,6 +259,8 @@ test "control bytes round trip and atomic history is private" {
     }
     try std.testing.expectEqualSlices(u8, &controls, loaded.entries.items[0].content);
     try std.testing.expectEqual(@as(u64, 42), loaded.entries.items[0].id);
+    try std.testing.expectEqualStrings(entries[0].rich.?, loaded.entries.items[0].rich.?);
+    try std.testing.expectEqualStrings(entries[0].app.?, loaded.entries.items[0].app.?);
     const stat = try tmp.dir.statFile("history.json");
     try std.testing.expectEqual(@as(std.fs.File.Mode, 0o600), stat.mode & 0o777);
 }

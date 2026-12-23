@@ -45,7 +45,11 @@ to Applications. It needs an Apple silicon Mac with macOS 13 or later.
 - **Keeps everything you copy:** text, links, colors, images and files, including
   several files at once.
 - **Finds it as you type.** Accents are optional: "sao paulo" finds "São Paulo".
-- **Previews** long text and images before you paste them.
+- **Keeps formatting**, and pastes as plain text when you ask with **⇧Return**.
+- **Remembers where it came from:** every entry shows the app it was copied in, and
+  typing the app's name finds it.
+- **Previews** long text, images and files, including PDFs and documents.
+- **Undoes** deletions, even clearing the whole history.
 - **Pins** the things you reuse. Pins never leave the history.
 - **Remembers as much as you want:** 50 to 1000 entries, for a day, a week, a month
   or for good.
@@ -60,11 +64,13 @@ to Applications. It needs an Apple silicon Mac with macOS 13 or later.
 | Type         | Search; every word must match                    |
 | **↑** **↓**  | Move, with **⌘** to jump to the first or last    |
 | **Return**   | Copy, or paste if Paste on select is on          |
+| **⇧Return**  | The same, as plain text                          |
 | **⌘1**–**⌘9** | Copy one of the first nine entries              |
 | **⌘Y**       | Preview                                          |
 | **⌘P**       | Pin or unpin                                     |
 | **⌘O**       | Open a link, or show a file or image in Finder   |
 | **⌘⌫**       | Delete                                           |
+| **⌘Z**       | Undo a deletion, for about five minutes          |
 | **⌘,**       | Settings                                         |
 | **Esc**      | Go back, clear the search, then close            |
 | **⌘Q**       | Quit                                             |
@@ -79,10 +85,13 @@ network requests.
   made in the instant you switch to one of those apps can still be captured.
 - History is readable only by your user account, but it is **not encrypted**:
 
-| What             | Where                                          |
-| ---------------- | ---------------------------------------------- |
-| History          | `~/.clipz_history.json`                        |
-| Images, settings | `~/Library/Application Support/Clipz`          |
+| What                         | Where                                 |
+| ---------------------------- | ------------------------------------- |
+| History                      | `~/.clipz_history.json`               |
+| Images, formatting, settings | `~/Library/Application Support/Clipz` |
+
+- A deleted entry leaves the history file at once, but its image or formatting stays on
+  disk until it can no longer be undone: about five minutes, or until you quit.
 
 To remove Clipz and its data, run `brew uninstall --zap --cask clipz`, or delete the app
 and both of these.
@@ -108,8 +117,8 @@ see what.
 <details><summary><b>Something I copied is missing</b></summary>
 
 Text over 1 MB, images over 256 MB and content marked as private are not kept.
-Formatting is not kept either: entries are plain text. Files are stored as references,
-so an entry stops working if its file is moved or deleted.
+Formatting over 8 MB, and images inside formatted text, are left out. Files are stored
+as references, so an entry stops working if its file is moved or deleted.
 
 </details>
 

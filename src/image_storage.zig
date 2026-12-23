@@ -1,6 +1,7 @@
 const std = @import("std");
 
-pub const Format = enum { png, jpg, tiff };
+/// Property lists hold the formatting of text entries.
+pub const Format = enum { png, jpg, tiff, plist };
 
 pub fn imageDir(allocator: std.mem.Allocator) ![]u8 {
     const home = try std.process.getEnvVarOwned(allocator, "HOME");
@@ -18,7 +19,7 @@ pub const ImageStore = struct {
         const name = std.fs.path.basename(path);
         if (!std.mem.startsWith(u8, name, "clipz_")) return false;
         const ext = std.fs.path.extension(name);
-        if (!std.mem.eql(u8, ext, ".png") and !std.mem.eql(u8, ext, ".jpg") and !std.mem.eql(u8, ext, ".tiff")) return false;
+        if (ext.len == 0 or std.meta.stringToEnum(Format, ext[1..]) == null) return false;
         const stem = name[6 .. name.len - ext.len];
         const separator = std.mem.indexOfScalar(u8, stem, '_') orelse return false;
         if (separator == 0 or separator == stem.len - 1) return false;

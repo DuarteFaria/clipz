@@ -3,6 +3,7 @@ mod backend;
 mod entry;
 mod macos;
 mod popover;
+mod preview;
 mod settings;
 mod settings_page;
 mod thumbnail;

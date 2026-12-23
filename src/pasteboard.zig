@@ -17,7 +17,10 @@ const c = struct {
 
 const utf8_encoding: usize = 4;
 const png_file_type: usize = 4;
+const binary_plist: usize = 200;
 const text_type = "public.utf8-plain-text";
+const remote_type = "com.apple.is-remote-clipboard";
+const rich_types = [_][]const u8{ "public.rtf", "public.html" };
 
 /// https://nspasteboard.org markers for content that must not enter a history.
 const private_types = [_][]const u8{
@@ -53,6 +56,11 @@ fn send1(comptime Return: type, object: c.Object, selector: [*:0]const u8, arg: 
 fn send2(comptime Return: type, object: c.Object, selector: [*:0]const u8, first: anytype, second: anytype) Return {
     const send: *const fn (c.Object, c.SEL, @TypeOf(first), @TypeOf(second)) callconv(cc) Return = @ptrCast(&c.objc_msgSend);
     return send(object, c.sel_registerName(selector).?, first, second);
+}
+
+fn send4(comptime Return: type, object: c.Object, selector: [*:0]const u8, first: anytype, second: anytype, third: anytype, fourth: anytype) Return {
+    const send: *const fn (c.Object, c.SEL, @TypeOf(first), @TypeOf(second), @TypeOf(third), @TypeOf(fourth)) callconv(cc) Return = @ptrCast(&c.objc_msgSend);
+    return send(object, c.sel_registerName(selector).?, first, second, third, fourth);
 }
 
 fn string(value: []const u8) !c.Object {
@@ -99,10 +107,10 @@ pub fn read(allocator: std.mem.Allocator, cfg: config.Config, images: image_stor
 
 /// Returns the change count produced by this write, so the monitor can tell
 /// Clipz's own writes from the user's copies.
-pub fn write(allocator: std.mem.Allocator, content: []const u8, entry_type: clipboard.ClipboardType) !i64 {
+pub fn write(allocator: std.mem.Allocator, content: []const u8, entry_type: clipboard.ClipboardType, rich: ?[]const u8) !i64 {
     const pool = c.objc_autoreleasePoolPush();
     defer c.objc_autoreleasePoolPop(pool);
-    return writeBoard(try defaultBoard(), allocator, content, entry_type);
+    return writeBoard(try defaultBoard(), allocator, content, entry_type, rich);
 }
 
 fn hasType(types: c.Object, name: []const u8) !bool {
@@ -113,7 +121,9 @@ fn readBoard(board: c.Object, allocator: std.mem.Allocator, cfg: config.Config, 
     const types = send0(?c.Object, board, "types") orelse return error.NoClipboardContent;
     for (private_types) |private| if (try hasType(types, private)) return error.PrivateContent;
 
-    if (try readFiles(board, allocator)) |paths| return .{ .content = paths, .type = .file };
+    const remote = try hasType(types, remote_type);
+
+    if (try readFiles(board, allocator)) |paths| return .{ .content = paths, .type = .file, .remote = remote };
 
     const image = for (image_formats) |candidate| {
         if (try hasType(types, candidate.type)) break candidate;
@@ -129,7 +139,14 @@ fn readBoard(board: c.Object, allocator: std.mem.Allocator, cfg: config.Config, 
         if (!describes_image) {
             if (text.len == 0) return error.NoClipboardContent;
             if (text.len > cfg.max_content_size) return error.ContentTooLarge;
-            return .{ .content = try allocator.dupe(u8, text), .type = clipboard.classify(text) };
+            const content = try allocator.dupe(u8, text);
+            errdefer allocator.free(content);
+            return .{
+                .content = content,
+                .type = clipboard.classify(text),
+                .rich = try saveFormatting(board, types, allocator, cfg, images),
+                .remote = remote,
+            };
         }
     }
 
@@ -139,9 +156,26 @@ fn readBoard(board: c.Object, allocator: std.mem.Allocator, cfg: config.Config, 
     if (found.format == .tiff) {
         // TIFF clipboard images are uncompressed; PNG is lossless and far smaller.
         if (try pngFromTiff(data)) |png|
-            return .{ .content = try images.save(allocator, dataBytes(png), .png), .type = .image };
+            return .{ .content = try images.save(allocator, dataBytes(png), .png), .type = .image, .remote = remote };
     }
-    return .{ .content = try images.save(allocator, dataBytes(data), found.format), .type = .image };
+    return .{ .content = try images.save(allocator, dataBytes(data), found.format), .type = .image, .remote = remote };
+}
+
+fn saveFormatting(board: c.Object, types: c.Object, allocator: std.mem.Allocator, cfg: config.Config, images: image_storage.ImageStore) !?[]const u8 {
+    const formats = send0(c.Object, try class("NSMutableDictionary"), "dictionary");
+    for (rich_types) |rich| {
+        if (!try hasType(types, rich)) continue;
+        const data = send1(?c.Object, board, "dataForType:", try string(rich)) orelse continue;
+        if (send0(usize, data, "length") <= cfg.max_rich_size) send2(void, formats, "setObject:forKey:", data, try string(rich));
+    }
+    if (send0(usize, formats, "count") == 0) return null;
+    const plist = send4(?c.Object, try class("NSPropertyListSerialization"), "dataWithPropertyList:format:options:error:", formats, binary_plist, @as(usize, 0), @as(?*c.Object, null)) orelse return error.OutOfMemory;
+    return try images.save(allocator, dataBytes(plist), .plist);
+}
+
+fn loadFormatting(path: []const u8) !?c.Object {
+    const data = send1(?c.Object, try class("NSData"), "dataWithContentsOfFile:", try string(path)) orelse return null;
+    return send4(?c.Object, try class("NSPropertyListSerialization"), "propertyListWithData:options:format:error:", data, @as(usize, 0), @as(?*usize, null), @as(?*c.Object, null));
 }
 
 fn pngFromTiff(tiff: c.Object) !?c.Object {
@@ -169,11 +203,18 @@ fn readFiles(board: c.Object, allocator: std.mem.Allocator) !?[]const u8 {
 }
 
 // Everything that can fail is prepared before clearing the user's clipboard.
-fn writeBoard(board: c.Object, allocator: std.mem.Allocator, content: []const u8, entry_type: clipboard.ClipboardType) !i64 {
+fn writeBoard(board: c.Object, allocator: std.mem.Allocator, content: []const u8, entry_type: clipboard.ClipboardType, rich: ?[]const u8) !i64 {
     switch (entry_type) {
         .text, .url, .color => {
             const value = try string(content);
+            // Without its formatting file, the text is still worth pasting.
+            const formats = if (rich) |path| try loadFormatting(path) else null;
             const revision = send0(i64, board, "clearContents");
+            // Apps that take the first type they understand expect the richest first.
+            if (formats) |found| for (rich_types) |name| {
+                const data = send1(?c.Object, found, "objectForKey:", try string(name)) orelse continue;
+                if (!send2(bool, board, "setData:forType:", data, try string(name))) return error.ClipboardWriteFailed;
+            };
             if (!send2(bool, board, "setString:forType:", value, try string(text_type))) return error.ClipboardWriteFailed;
             return revision;
         },
@@ -240,16 +281,17 @@ const TestBoard = struct {
     fn expect(self: *TestBoard, expected_type: clipboard.ClipboardType, expected: []const u8) !void {
         const captured = try self.read();
         defer std.testing.allocator.free(captured.content);
+        try std.testing.expect(captured.rich == null);
         try std.testing.expectEqual(expected_type, captured.type);
         try std.testing.expectEqualStrings(expected, captured.content);
     }
 
     fn read(self: *TestBoard) !clipboard.ClipboardContent {
-        return readBoard(self.object, std.testing.allocator, .{ .max_content_size = 64 }, .{ .root = self.root });
+        return readBoard(self.object, std.testing.allocator, .{ .max_content_size = 64, .max_rich_size = 64 }, .{ .root = self.root });
     }
 
     fn write(self: *TestBoard, content: []const u8, entry_type: clipboard.ClipboardType) !i64 {
-        return writeBoard(self.object, std.testing.allocator, content, entry_type);
+        return writeBoard(self.object, std.testing.allocator, content, entry_type, null);
     }
 };
 
@@ -285,13 +327,38 @@ test "text wins over a rendering of itself, images win over their own address" {
     try board.put(&.{ .{ "public.png", png }, .{ text_type, "cell A1" } });
     try board.expect(.text, "cell A1");
 
-    try board.put(&.{ .{ "public.png", png }, .{ text_type, "https://example.com/cat.png" } });
+    try board.put(&.{ .{ "public.png", png }, .{ text_type, "https://example.com/cat.png" }, .{ remote_type, "" } });
     const captured = try board.read();
     defer std.testing.allocator.free(captured.content);
+    try std.testing.expect(captured.remote);
     try std.testing.expectEqual(clipboard.ClipboardType.image, captured.type);
     const saved = try std.fs.cwd().readFileAlloc(std.testing.allocator, captured.content, 1024);
     defer std.testing.allocator.free(saved);
     try std.testing.expectEqualStrings(png, saved);
+}
+
+test "formatting survives capture and restore unless it is too large" {
+    var board = try TestBoard.init();
+    defer board.deinit();
+    const allocator = std.testing.allocator;
+    const rtf = "{\\rtf1 \\b bold\xe9}";
+    const html = "<b>bold</b>";
+    try board.put(&.{ .{ text_type, "bold" }, .{ "public.rtf", rtf }, .{ "public.html", html } });
+    const captured = try board.read();
+    defer allocator.free(captured.content);
+    defer allocator.free(captured.rich.?);
+
+    _ = try writeBoard(board.object, allocator, captured.content, .text, captured.rich);
+    for ([_][]const u8{ "public.rtf", "public.html", text_type }, [_][]const u8{ rtf, html, "bold" }) |name, expected| {
+        try std.testing.expectEqualStrings(expected, dataBytes(send1(c.Object, board.object, "dataForType:", try string(name))));
+    }
+
+    try std.fs.deleteFileAbsolute(captured.rich.?);
+    _ = try writeBoard(board.object, allocator, captured.content, .text, captured.rich);
+    try board.expect(.text, "bold");
+
+    try board.put(&.{ .{ text_type, "bold" }, .{ "public.html", "x" ** 65 } });
+    try board.expect(.text, "bold");
 }
 
 test "several files and folders round trip as file references" {

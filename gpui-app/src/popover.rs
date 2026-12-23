@@ -1,7 +1,8 @@
 use crate::{
     app::{Clipz, Event},
-    entry::{age, parse_color, search, Entry, EntryKind},
-    thumbnail::{LoadedThumbnail, Thumbnail, ThumbnailSize},
+    entry::{age, parse_color, search, shorten_home, Entry, EntryKind},
+    preview::Preview,
+    thumbnail::{AppIcon, LoadedThumbnail, Thumbnail},
 };
 use futures::{channel::mpsc::UnboundedSender, FutureExt};
 use gpui::{
@@ -22,6 +23,8 @@ actions!(
         First,
         Last,
         Copy,
+        CopyPlain,
+        Undo,
         TogglePin,
         Delete,
         OpenOriginal,
@@ -45,6 +48,7 @@ const PAGE_ROWS: isize = 7;
 const ROW_HEIGHT: f32 = 48.0;
 /// Previewing is for recognising an entry; laying out a megabyte is not.
 const PREVIEW_CHARS: usize = 20_000;
+const PREVIEW_HEIGHT: f32 = 310.0;
 
 // A dark tray holding paper slips: the selected clip is the slip pulled out.
 pub const PAPER: u32 = 0xf4ecdc;
@@ -70,6 +74,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-up", First, context),
         KeyBinding::new("cmd-down", Last, context),
         KeyBinding::new("enter", Copy, context),
+        KeyBinding::new("shift-enter", CopyPlain, context),
+        KeyBinding::new("cmd-z", Undo, context),
         KeyBinding::new("cmd-p", TogglePin, context),
         KeyBinding::new("cmd-backspace", Delete, context),
         KeyBinding::new("cmd-o", OpenOriginal, context),
@@ -100,7 +106,6 @@ pub struct Popover {
     /// Settings: listening for a new shortcut, and what was wrong with the last one.
     pub recording: bool,
     pub recording_hint: Option<SharedString>,
-    pub confirming_clear: bool,
     entries: Rc<[Entry]>,
     query: String,
     // Uncommitted input, such as a dead key waiting for its letter.
@@ -110,7 +115,7 @@ pub struct Popover {
     selected: Option<u64>,
     list: UniformListScrollHandle,
     preview_scroll: ScrollHandle,
-    previewed_image: Option<PathBuf>,
+    previewed: Option<(PathBuf, EntryKind)>,
     _subscriptions: [Subscription; 3],
 }
 
@@ -163,7 +168,6 @@ impl Popover {
             page: Page::History,
             recording: false,
             recording_hint: None,
-            confirming_clear: false,
             results: search(&entries, ""),
             entries,
             query: String::new(),
@@ -171,7 +175,7 @@ impl Popover {
             selected: None,
             list: UniformListScrollHandle::new(),
             preview_scroll: ScrollHandle::new(),
-            previewed_image: None,
+            previewed: None,
             _subscriptions: subscriptions,
         }
     }
@@ -212,9 +216,9 @@ impl Popover {
         self.select_position(next, cx);
     }
 
-    fn copy(&mut self, position: usize, cx: &mut Context<Self>) {
+    fn copy(&mut self, position: usize, plain: bool, cx: &mut Context<Self>) {
         if let Some(id) = self.entry_at(position).map(|entry| entry.id) {
-            self.clipz.update(cx, |clipz, cx| clipz.select(id, cx));
+            self.clipz.update(cx, |clipz, cx| clipz.select(id, plain, cx));
         }
     }
 
@@ -230,6 +234,10 @@ impl Popover {
             self.selected = neighbour.map(|entry| entry.id);
         }
         self.clipz.update(cx, |clipz, cx| clipz.remove(id, cx));
+    }
+
+    fn undo(&mut self, cx: &mut Context<Self>) {
+        self.clipz.update(cx, |clipz, cx| clipz.undo(cx));
     }
 
     fn toggle_pin(&mut self, position: usize, cx: &mut Context<Self>) {
@@ -258,7 +266,6 @@ impl Popover {
 
     pub fn show(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
-        self.confirming_clear = false;
         self.recording = false;
         self.recording_hint = None;
         cx.notify();
@@ -400,8 +407,17 @@ impl Popover {
         } else {
             (TEXT, TEXT_SOFT)
         };
-        let thumbnail = (entry.kind == EntryKind::Image).then(|| {
-            window.use_asset::<Thumbnail>(&(entry.content.to_string().into(), ThumbnailSize::Square(64)), cx)
+        let thumbnail = (entry.kind == EntryKind::Image)
+            .then(|| window.use_asset::<Thumbnail>(&entry.content.to_string().into(), cx));
+        let app = entry.app.as_ref().map(|app| {
+            let icon = window.use_asset::<AppIcon>(&app.bundle_id, cx).flatten();
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(4.0))
+                .children(icon.map(|icon| img(icon).size(px(12.0))))
+                .child(app.name.clone())
         });
 
         let detail = match &thumbnail {
@@ -482,6 +498,7 @@ impl Popover {
                                             .text_size(px(11.0))
                                             .text_color(rgb(secondary))
                                             .child(div().flex_shrink_0().child(when))
+                                            .children(app)
                                             .children(detail.map(|detail| {
                                                 div().text_ellipsis().line_clamp(1).child(detail)
                                             })),
@@ -503,7 +520,7 @@ impl Popover {
                         )
                     }),
             )
-            .on_click(cx.listener(move |this, _, _, cx| this.copy(position, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| this.copy(position, false, cx)))
     }
 
     fn row_button(
@@ -528,50 +545,47 @@ impl Popover {
         let Some(entry) = self.results.get(self.position()).map(|index| &entries[*index]) else {
             return self.render_list(cx);
         };
-        let content = match entry.kind {
-            EntryKind::Image => {
-                let path = PathBuf::from(entry.content.as_ref());
-                let image = window.use_asset::<Thumbnail>(&(path.clone(), PREVIEW_IMAGE), cx);
-                self.keep_only_preview(Some(path), Some(window), cx);
-                match image {
-                    Some(Some(loaded)) => img(loaded.image)
-                        .w_full()
-                        .max_h(px(330.0))
-                        .object_fit(ObjectFit::ScaleDown)
-                        .into_any_element(),
-                    Some(None) => "This image file is missing.".into_any_element(),
+        let single_file =
+            matches!(entry.kind, EntryKind::Image | EntryKind::File) && entry.paths().count() == 1;
+        let source = single_file.then(|| (PathBuf::from(entry.content.as_ref()), entry.kind));
+        self.keep_only_preview(source.clone(), Some(window), cx);
+        let content = match (source, entry.kind) {
+            (Some(source), _) => {
+                let preview = match window.use_asset::<Preview>(&source, cx) {
+                    Some(Some(Preview::Image(image))) => {
+                        let size = image.size(0).map(|pixels| pixels.0 as f32 / 2.0);
+                        let scale = (PREVIEW_HEIGHT / size.height).min(1.0);
+                        img(image)
+                            .w(px(size.width * scale))
+                            .h(px(size.height * scale))
+                            .mx_auto()
+                            .into_any_element()
+                    }
+                    Some(Some(Preview::Text(text))) => render_text(&text),
+                    Some(None) => "This file is missing or cannot be read.".into_any_element(),
                     None => div().into_any_element(),
-                }
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .when(entry.kind == EntryKind::File, |el| {
+                        el.child(
+                            div()
+                                .text_color(rgb(TEXT_SOFT))
+                                .children(entry.paths().map(shorten_home)),
+                        )
+                    })
+                    .child(preview)
+                    .into_any_element()
             }
-            EntryKind::File => div()
+            (None, EntryKind::File) => div()
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                .children(entry.paths().map(|path| path.display().to_string()))
+                .children(entry.paths().map(shorten_home))
                 .into_any_element(),
-            _ => {
-                let text = entry.content.as_ref();
-                let end = text
-                    .char_indices()
-                    .nth(PREVIEW_CHARS)
-                    .map_or(text.len(), |(index, _)| index);
-                div()
-                    .font_family("Menlo")
-                    .text_size(px(11.5))
-                    .line_height(px(17.0))
-                    .child(SharedString::from(
-                        text[..end].replace("\r\n", "\n").replace('\r', "\n"),
-                    ))
-                    .when(end < text.len(), |el| {
-                        el.child(
-                            div()
-                                .pt(px(10.0))
-                                .text_color(rgb(TEXT_SOFT))
-                                .child("Preview shortened. Copying uses the full text."),
-                        )
-                    })
-                    .into_any_element()
-            }
+            _ => render_text(&entry.content),
         };
         div()
             .id("preview")
@@ -586,15 +600,19 @@ impl Popover {
     }
 
     /// Previews are large, so only the one on screen stays in memory.
-    fn keep_only_preview(&mut self, path: Option<PathBuf>, window: Option<&mut Window>, cx: &mut App) {
-        if self.previewed_image != path {
-            if let Some(previous) = std::mem::replace(&mut self.previewed_image, path) {
-                let previous = (previous, PREVIEW_IMAGE);
-                let (loading, _) = cx.fetch_asset::<Thumbnail>(&previous);
-                if let Some(Some(loaded)) = loading.now_or_never() {
-                    cx.drop_image(loaded.image, window);
+    fn keep_only_preview(
+        &mut self,
+        source: Option<(PathBuf, EntryKind)>,
+        window: Option<&mut Window>,
+        cx: &mut App,
+    ) {
+        if self.previewed != source {
+            if let Some(previous) = std::mem::replace(&mut self.previewed, source) {
+                let (loading, _) = cx.fetch_asset::<Preview>(&previous);
+                if let Some(Some(Preview::Image(image))) = loading.now_or_never() {
+                    cx.drop_image(image, window);
                 }
-                cx.remove_asset::<Thumbnail>(&previous);
+                cx.remove_asset::<Preview>(&previous);
             }
         }
     }
@@ -643,12 +661,18 @@ impl Popover {
         } else {
             "Copy"
         };
-        let hints: &[(&str, &str)] = match self.page {
-            Page::Settings => &[("esc", "Back")],
-            Page::Preview => &[("↵", verb), ("↑↓", "Browse"), ("esc", "Back")],
-            Page::History => &[("↵", verb), ("⌘Y", "Preview"), ("⌘P", "Pin")],
-        };
-        let hints: Vec<_> = hints.iter().map(|(key, label)| hint(key, label)).collect();
+        let rich = self.entry_at(self.position()).is_some_and(|entry| entry.rich);
+        let undoable = self.page == Page::History && clipz.undoable > 0;
+        let hints = [
+            ("↵", verb, self.page != Page::Settings),
+            ("⇧↵", "Plain", self.page != Page::Settings && rich),
+            ("↑↓", "Browse", self.page == Page::Preview),
+            ("esc", "Back", self.page != Page::History),
+            ("⌘Y", "Preview", self.page == Page::History && !(rich && undoable)),
+            ("⌘P", "Pin", self.page == Page::History && !undoable),
+        ];
+        let hints = hints.into_iter().filter(|(_, _, shown)| *shown);
+        let hints: Vec<_> = hints.map(|(key, label, _)| hint(key, label)).collect();
         div()
             .flex()
             .items_center()
@@ -662,6 +686,15 @@ impl Popover {
             .text_size(px(11.0))
             .text_color(rgb(TEXT_SOFT))
             .children(hints)
+            .when(undoable, |el| {
+                el.child(
+                    hint("⌘Z", "Undo")
+                        .id("undo")
+                        .text_color(rgb(AMBER))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.undo(cx))),
+                )
+            })
             .child(div().flex_1())
             .when(paused, |el| {
                 el.child(div().text_color(rgb(AMBER)).child("Paused"))
@@ -700,8 +733,6 @@ impl Popover {
     }
 }
 
-const PREVIEW_IMAGE: ThumbnailSize = ThumbnailSize::Within(700);
-
 impl Render for Popover {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.page {
@@ -726,9 +757,13 @@ impl Render for Popover {
             .on_action(cx.listener(|this, _: &First, _, cx| this.page(isize::MIN, cx)))
             .on_action(cx.listener(|this, _: &Last, _, cx| this.page(isize::MAX, cx)))
             .when(self.page != Page::Settings, |el| {
-                el.on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(this.position(), cx)))
+                el.on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(this.position(), false, cx)))
+                    .on_action(cx.listener(|this, _: &CopyPlain, _, cx| this.copy(this.position(), true, cx)))
+                    .on_action(cx.listener(|this, _: &Undo, _, cx| this.undo(cx)))
                     .on_action(
-                        cx.listener(|this, CopyNth(position): &CopyNth, _, cx| this.copy(*position, cx)),
+                        cx.listener(|this, CopyNth(position): &CopyNth, _, cx| {
+                            this.copy(*position, false, cx)
+                        }),
                     )
                     .on_action(cx.listener(|this, _: &TogglePin, _, cx| this.toggle_pin(this.position(), cx)))
                     .on_action(cx.listener(|this, _: &Delete, _, cx| this.delete(this.position(), cx)))
@@ -795,6 +830,29 @@ impl Popover {
                     .child(title),
             )
     }
+}
+
+fn render_text(text: &str) -> AnyElement {
+    let end = text
+        .char_indices()
+        .nth(PREVIEW_CHARS)
+        .map_or(text.len(), |(index, _)| index);
+    div()
+        .font_family("Menlo")
+        .text_size(px(11.5))
+        .line_height(px(17.0))
+        .child(SharedString::from(
+            text[..end].replace("\r\n", "\n").replace('\r', "\n"),
+        ))
+        .when(end < text.len(), |el| {
+            el.child(
+                div()
+                    .pt(px(10.0))
+                    .text_color(rgb(TEXT_SOFT))
+                    .child("Only the beginning is shown."),
+            )
+        })
+        .into_any_element()
 }
 
 fn last_character(text: &str) -> usize {
@@ -894,7 +952,7 @@ pub fn text_button(id: &'static str, label: impl Into<SharedString>) -> gpui::St
         .child(label.into())
 }
 
-fn hint(key: &str, label: &str) -> impl IntoElement {
+fn hint(key: &str, label: &str) -> gpui::Div {
     div()
         .flex()
         .gap(px(5.0))

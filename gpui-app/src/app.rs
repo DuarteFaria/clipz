@@ -3,7 +3,7 @@ use crate::{
     entry::Entry,
     macos::{self, StatusIcon, StatusItem},
     popover::Popover,
-    settings::{shortcut_label, IgnoredApp, Settings},
+    settings::{shortcut_label, Settings, SourceApp},
 };
 use futures::channel::mpsc::UnboundedSender;
 use global_hotkey::{hotkey::HotKey, GlobalHotKeyManager};
@@ -30,16 +30,18 @@ pub enum Event {
     Backend { generation: u64, message: Message },
     Hotkey,
     StatusItemClicked,
-    AppActivated(Option<IgnoredApp>),
+    AppActivated(Option<SourceApp>),
     PopoverBlurred,
 }
 
 /// Everything that outlives the popover.
 pub struct Clipz {
     pub entries: Rc<[Entry]>,
+    /// How many entries undoing the last deletion would bring back.
+    pub undoable: usize,
     pub settings: Settings,
     pub paused: bool,
-    pub frontmost: Option<IgnoredApp>,
+    pub frontmost: Option<SourceApp>,
     errors: BTreeMap<ErrorSource, String>,
     events: UnboundedSender<Event>,
     backend: Option<Backend>,
@@ -57,6 +59,7 @@ impl Clipz {
     pub fn new(events: UnboundedSender<Event>, cx: &mut Context<Self>) -> Self {
         let mut clipz = Self {
             entries: Rc::new([]),
+            undoable: 0,
             settings: Settings::load(),
             paused: false,
             frontmost: macos::frontmost_app(),
@@ -114,6 +117,7 @@ impl Clipz {
             }
             Event::AppActivated(app) => {
                 self.frontmost = app;
+                self.send_source_app(cx);
                 self.update_suspension(cx);
             }
             Event::PopoverBlurred => {
@@ -125,7 +129,10 @@ impl Clipz {
 
     fn receive(&mut self, message: Message, cx: &mut Context<Self>) {
         match message {
-            Message::Entries { data } => self.entries = data.into(),
+            Message::Entries { data, undoable } => {
+                self.entries = data.into();
+                self.undoable = undoable;
+            }
             Message::SelectSuccess => {
                 self.errors.remove(&ErrorSource::Restore);
                 // Closed already means the user moved on to another app.
@@ -215,13 +222,23 @@ impl Clipz {
             self.generation,
             self.events.clone(),
         ) {
-            Ok(backend) => self.backend = Some(backend),
+            Ok(backend) => {
+                self.backend = Some(backend);
+                self.send_source_app(cx);
+            }
             Err(error) => self.report(
                 ErrorSource::Startup,
                 format!("Clipz could not start: {error:#}."),
                 cx,
             ),
         }
+    }
+
+    fn send_source_app(&mut self, cx: &mut Context<Self>) {
+        let app = self.frontmost.as_ref();
+        let app = app.map_or(String::new(), |app| format!("{} {}", app.bundle_id, app.name));
+        // Apps choose their own name; a line break would start another command.
+        self.send(&format!("source-app:{}", app.replace(['\r', '\n'], " ")), cx);
     }
 
     pub fn is_running(&self) -> bool {
@@ -241,8 +258,13 @@ impl Clipz {
         .detach_and_log_err(cx);
     }
 
-    pub fn select(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.send(&format!("select-entry-id:{id}"), cx);
+    pub fn select(&mut self, id: u64, plain: bool, cx: &mut Context<Self>) {
+        let command = if plain {
+            "select-plain-id"
+        } else {
+            "select-entry-id"
+        };
+        self.send(&format!("{command}:{id}"), cx);
     }
 
     pub fn remove(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -255,6 +277,10 @@ impl Clipz {
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.send("clear", cx);
+    }
+
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
+        self.send("undo", cx);
     }
 
     // ---------- Settings ----------
